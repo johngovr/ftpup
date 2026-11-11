@@ -1,0 +1,40 @@
+# ---- Local scratch / test output ----
+/.tmp/
+
+# ---- Build output ----
+/bin/
+/dist/
+/out/
+/build/
+*.exe
+*.dll
+
+# ---- Runtime artifacts ----
+/logs/
+*.state.json
+*.state.json.tmp
+*.state.json.corrupt-*
+ftpup.toml
+ftpup.env
+
+# ---- Go ----
+*.test
+*.out
+*.prof
+*.pprof
+coverage.txt
+coverage.html
+/vendor/
+
+# ---- IDE / Editor ----
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ---- OS ----
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store

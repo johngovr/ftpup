@@ -1,0 +1,348 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/johngovr/ftpup/internal/config"
+	"github.com/johngovr/ftpup/internal/logging"
+	"github.com/johngovr/ftpup/internal/mailer"
+	"github.com/johngovr/ftpup/internal/state"
+	"github.com/johngovr/ftpup/internal/testutil"
+	"github.com/johngovr/ftpup/internal/uploader"
+)
+
+type fakeClock struct{ t time.Time }
+
+func (f *fakeClock) Now() time.Time          { return f.t }
+func (f *fakeClock) Advance(d time.Duration) { f.t = f.t.Add(d) }
+
+type fakeMailer struct {
+	mu   sync.Mutex
+	sent []mailer.Batch
+	err  error
+}
+
+func (m *fakeMailer) Send(b mailer.Batch) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	m.sent = append(m.sent, b)
+	return nil
+}
+
+func (m *fakeMailer) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sent)
+}
+
+func testConfig(t *testing.T, watchDir, failedDir string) *config.Config {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Watch.Dir = watchDir
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.IncludeExisting = true
+	cfg.Remote.Host = "example.com"
+	cfg.Remote.User = "backup"
+	cfg.Remote.BasePath = "/upload"
+	cfg.Remote.FailedDir = failedDir
+	cfg.Remote.Retries = 1
+	cfg.Remote.RetryBackoffDurations = []time.Duration{0}
+	cfg.Remote.Concurrency = 1
+	cfg.Delete.AfterUpload = config.Duration(5 * time.Minute)
+	cfg.Delete.RetryInterval = config.Duration(time.Minute)
+	cfg.Report.BatchSize = 50
+	cfg.Report.IdleFlush = config.Duration(30 * time.Minute)
+	cfg.SMTP.Host = "smtp.example.com"
+	cfg.SMTP.To = []string{"ops@example.com"}
+	cfg.General.LogFile = filepath.Join(testutil.TempDir(t), "ftpup.log")
+	cfg.General.StateFile = filepath.Join(testutil.TempDir(t), "ftpup.state.json")
+	return cfg
+}
+
+func newTestApp(t *testing.T, cfg *config.Config, fs *uploader.FakeFS) (*App, *state.Store, *fakeMailer) {
+	t.Helper()
+	store, err := state.Load(cfg.General.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail := &fakeMailer{}
+	a := New(cfg, store, fs.Factory(), mail, logging.NewForTest(logging.Error))
+	return a, store, mail
+}
+
+func writeFile(t *testing.T, path, data string) os.FileInfo {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func TestProcessUploadAndDelayedDelete(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	failed := filepath.Join(dir, "failed")
+	cfg := testConfig(t, watch, failed)
+	fs := uploader.NewFakeFS()
+	a, store, _ := newTestApp(t, cfg, fs)
+	clock := &fakeClock{t: time.Now()}
+	a.SetClock(clock)
+
+	local := filepath.Join(watch, "a.txt")
+	writeFile(t, local, "hello")
+	target, _ := fs.Factory()()
+
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusOK || r.item.Error != "" {
+		t.Fatalf("result = %+v", r)
+	}
+	if !strings.HasSuffix(r.item.RemotePath, "/upload/a.txt") {
+		t.Fatalf("remote path = %s", r.item.RemotePath)
+	}
+	if fs.UploadCount() != 1 {
+		t.Fatalf("uploads = %d", fs.UploadCount())
+	}
+	a.handleResult(r)
+	if got := len(store.PendingReport()); got != 1 {
+		t.Fatalf("pending report = %d", got)
+	}
+	if got := len(store.PendingDeletes()); got != 1 {
+		t.Fatalf("pending delete = %d", got)
+	}
+
+	clock.Advance(4 * time.Minute)
+	a.processDeletes(clock.Now())
+	if _, err := os.Stat(local); err != nil {
+		t.Fatalf("file deleted too early: %v", err)
+	}
+	clock.Advance(2 * time.Minute)
+	a.processDeletes(clock.Now())
+	if _, err := os.Stat(local); !os.IsNotExist(err) {
+		t.Fatalf("file should be deleted, err=%v", err)
+	}
+	if got := len(store.PendingDeletes()); got != 0 {
+		t.Fatalf("pending delete after cleanup = %d", got)
+	}
+}
+
+func TestProcessSkippedSame(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	local := filepath.Join(watch, "a.txt")
+	info := writeFile(t, local, "hello")
+	fs.Put("/upload/a.txt", info.Size(), info.ModTime())
+
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusSkippedSame {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	if fs.UploadCount() != 0 {
+		t.Fatalf("should not upload, got %d", fs.UploadCount())
+	}
+}
+
+func TestProcessSkippedExists(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	local := filepath.Join(watch, "a.txt")
+	info := writeFile(t, local, "hello")
+	fs.Put("/upload/a.txt", info.Size(), info.ModTime().Add(time.Hour))
+
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusSkippedExists {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	if fs.UploadCount() != 0 {
+		t.Fatalf("should not upload, got %d", fs.UploadCount())
+	}
+}
+
+func TestProcessOverwrite(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Remote.ExistPolicy = "overwrite"
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	local := filepath.Join(watch, "a.txt")
+	info := writeFile(t, local, "hello")
+	fs.Put("/upload/a.txt", info.Size()+100, info.ModTime())
+
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusOverwritten {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	if fs.UploadCount() != 1 {
+		t.Fatalf("uploads = %d", fs.UploadCount())
+	}
+}
+
+func TestRetriesExhaustedMovesToFailedDir(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	failed := filepath.Join(dir, "failed")
+	cfg := testConfig(t, watch, failed)
+	fs := uploader.NewFakeFS()
+	fs.UploadHook = func(_, _ string) error { return errors.New("boom") }
+	a, store, _ := newTestApp(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	local := filepath.Join(watch, "sub", "a.txt")
+	writeFile(t, local, "hello")
+
+	// Pre-create a conflicting destination so a timestamp suffix is added.
+	existing := filepath.Join(failed, "sub", "a.txt")
+	writeFile(t, existing, "old")
+
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusFailed {
+		t.Fatalf("status = %s (%+v)", r.item.Status, r)
+	}
+	if r.item.Attempts != 2 {
+		t.Fatalf("attempts = %d", r.item.Attempts)
+	}
+	if _, err := os.Stat(local); !os.IsNotExist(err) {
+		t.Fatalf("local file should be moved away, err=%v", err)
+	}
+	matches, _ := filepath.Glob(filepath.Join(failed, "sub", "a.*.txt"))
+	if len(matches) != 1 {
+		t.Fatalf("expected timestamped failed file, got %v", matches)
+	}
+	a.handleResult(r)
+	if len(store.PendingReport()) != 1 || store.PendingReport()[0].Status != state.StatusFailed {
+		t.Fatalf("pending report = %+v", store.PendingReport())
+	}
+	if len(store.PendingDeletes()) != 0 {
+		t.Fatalf("failed upload must not schedule delete")
+	}
+}
+
+func TestRemotePathPreservesRelative(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Remote.PreserveRelativePath = true
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+
+	local := filepath.Join(watch, "sub", "deep", "a.txt")
+	if got := a.remotePath(local); got != "/upload/sub/deep/a.txt" {
+		t.Fatalf("remote path = %s", got)
+	}
+}
+
+func TestRunEndToEnd(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Delete.AfterUpload = config.Duration(time.Hour)
+	cfg.Report.BatchSize = 1
+	cfg.General.LogFile = filepath.Join(dir, "ftpup.log")
+	fs := uploader.NewFakeFS()
+	a, _, mail := newTestApp(t, cfg, fs)
+
+	local := filepath.Join(watch, "a.txt")
+	writeFile(t, local, "hello")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if mail.count() > 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	if mail.count() == 0 {
+		t.Fatal("expected a batch e-mail")
+	}
+	if fs.UploadCount() == 0 {
+		t.Fatal("expected an upload")
+	}
+}
+
+func TestRealClockUsesConfiguredLocation(t *testing.T) {
+	loc := time.FixedZone("plus1", 3600)
+	c := realClock{loc: loc}
+	if _, off := c.Now().Zone(); off != 3600 {
+		t.Fatalf("offset = %d, want 3600", off)
+	}
+}
+
+func TestHandleResultOnlyDeletesVerifiedUploads(t *testing.T) {
+	dir := testutil.TempDir(t)
+	cfg := testConfig(t, filepath.Join(dir, "inbox"), filepath.Join(dir, "failed"))
+	a, store, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+
+	for _, tc := range []struct {
+		path   string
+		status state.Status
+		delete bool
+	}{
+		{"ok.txt", state.StatusOK, true},
+		{"same.txt", state.StatusSkippedSame, true},
+		{"overwrote.txt", state.StatusOverwritten, true},
+		{"exists.txt", state.StatusSkippedExists, false},
+		{"failed.txt", state.StatusFailed, false},
+	} {
+		a.handleResult(result{item: state.ReportItem{Path: tc.path, Status: tc.status}})
+	}
+
+	want := map[string]bool{"ok.txt": true, "same.txt": true, "overwrote.txt": true}
+	got := map[string]bool{}
+	for _, d := range store.PendingDeletes() {
+		got[d.Path] = true
+	}
+	for _, tc := range []string{"ok.txt", "same.txt", "overwrote.txt", "exists.txt", "failed.txt"} {
+		if got[tc] != want[tc] {
+			t.Errorf("pending delete for %s = %v, want %v", tc, got[tc], want[tc])
+		}
+	}
+}

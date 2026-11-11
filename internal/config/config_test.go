@@ -1,0 +1,128 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/johngovr/ftpup/internal/testutil"
+)
+
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	dir := testutil.TempDir(t)
+	p := filepath.Join(dir, "ftpup.toml")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func inject(body, anchor, extra string) string {
+	return strings.Replace(body, anchor, anchor+"\n"+extra, 1)
+}
+
+const minimal = `
+[watch]
+dir = "%WATCH%"
+
+[remote]
+host = "example.com"
+user = "backup"
+
+[smtp]
+host = "mail.example.com"
+to = ["ops@example.com"]
+`
+
+func TestLoadDefaultsAndPaths(t *testing.T) {
+	watch := testutil.TempDir(t)
+	body := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(watch))
+	body += `
+`
+	p := writeConfig(t, body)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Remote.Protocol != "ftp" || cfg.Remote.Port != 21 {
+		t.Fatalf("protocol/port = %s/%d", cfg.Remote.Protocol, cfg.Remote.Port)
+	}
+	if cfg.Watch.Stability() != 15*time.Second {
+		t.Fatalf("stability = %v", cfg.Watch.Stability())
+	}
+	if cfg.Delete.AfterUpload.D() != 5*time.Minute {
+		t.Fatalf("after_upload = %v", cfg.Delete.AfterUpload.D())
+	}
+	if len(cfg.Remote.RetryBackoffDurations) != 3 || cfg.Remote.RetryBackoffDurations[2] != 2*time.Minute {
+		t.Fatalf("backoff = %v", cfg.Remote.RetryBackoffDurations)
+	}
+	if cfg.General.LogFile != filepath.Join(filepath.Dir(p), "logs", "ftpup.log") {
+		t.Fatalf("log file not resolved: %s", cfg.General.LogFile)
+	}
+	if cfg.General.StateFile != filepath.Join(filepath.Dir(p), "ftpup.state.json") {
+		t.Fatalf("state file not resolved: %s", cfg.General.StateFile)
+	}
+	wantFailed := filepath.Join(filepath.Dir(watch), "ftpup-failed")
+	if cfg.Remote.FailedDir != wantFailed {
+		t.Fatalf("failed dir = %s, want %s", cfg.Remote.FailedDir, wantFailed)
+	}
+}
+
+func TestLoadUnknownField(t *testing.T) {
+	body := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	body = strings.Replace(body, `user = "backup"`, "user = \"backup\"\nbogus = 1", 1)
+	p := writeConfig(t, body)
+	_, err := Load(p)
+	if err == nil || !strings.Contains(err.Error(), "unknown config field") {
+		t.Fatalf("expected unknown field error, got %v", err)
+	}
+}
+
+func TestLoadValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"missing watch", strings.ReplaceAll(minimal, `dir = "%WATCH%"`, ""), "watch.dir"},
+		{"bad protocol", inject(minimal, `host = "example.com"`, `protocol = "gopher"`), "remote.protocol"},
+		{"bad retries", inject(minimal, `host = "example.com"`, `retries = 5`), "retry_backoff"},
+		{"bad log level", strings.ReplaceAll(minimal, "%WATCH%", "x") + "\n[general]\nlog_level = \"trace\"\n", "log_level"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestResolveSecrets(t *testing.T) {
+	body := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FTPUP_FTP_PASSWORD", "")
+	_, err = cfg.ResolveSecrets()
+	if err == nil || !strings.Contains(err.Error(), "FTPUP_FTP_PASSWORD") {
+		t.Fatalf("expected missing FTP password error, got %v", err)
+	}
+
+	t.Setenv("FTPUP_FTP_PASSWORD", "secret")
+	secrets, err := cfg.ResolveSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secrets.FTPPassword != "secret" {
+		t.Fatalf("password = %q", secrets.FTPPassword)
+	}
+	if cfg.RemoteURL() != "ftp://backup@example.com:21/" {
+		t.Fatalf("remote url = %s", cfg.RemoteURL())
+	}
+}

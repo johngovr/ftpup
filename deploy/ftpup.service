@@ -1,0 +1,19 @@
+[Unit]
+Description=ftpup directory watcher / FTP uploader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ftpup
+Group=ftpup
+EnvironmentFile=/etc/ftpup/ftpup.env
+ExecStart=/usr/local/bin/ftpup run -config /etc/ftpup/ftpup.toml
+Restart=on-failure
+RestartSec=5s
+# Graceful shutdown: SIGTERM is handled by ftpup (drain uploads, flush batch).
+TimeoutStopSec=45s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

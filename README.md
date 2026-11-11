@@ -1,0 +1,191 @@
+# ftpup
+
+目录监控上传守护进程：监控本地目录，等待文件“完整写入”后，通过 FTP / FTPS / SFTP
+上传到远程路径，按策略处理已存在文件，上传成功延时删除本地文件，并按批次通过 SMTP
+发送汇总邮件（正文 + CSV 附件）。常驻运行，支持 Windows 服务与 systemd。
+
+对应文档：`.scratch/ftpup-daemon/spec.md`、`.scratch/ftpup-daemon/plan.md`。
+
+## 快速开始
+
+```powershell
+# 1. 准备配置与口令
+Copy-Item ftpup.toml.example ftpup.toml
+# 编辑 ftpup.toml 中的 watch.dir / remote / smtp
+$env:FTPUP_FTP_PASSWORD = "..."
+$env:FTPUP_SMTP_PASSWORD = "..."
+
+# 2. 构建并前台运行
+go build -o bin/ftpup.exe ./cmd/ftpup
+.\bin\ftpup.exe run -config .\ftpup.toml
+
+# 3. 版本
+.\bin\ftpup.exe version
+```
+
+Linux：
+
+```bash
+CGO_ENABLED=0 go build -o bin/ftpup ./cmd/ftpup
+FTPUP_FTP_PASSWORD=... FTPUP_SMTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.toml
+```
+
+## 子命令
+
+| 命令 | 说明 |
+|---|---|
+| `ftpup run [-config path]` | 前台运行；Windows 服务也用它启动 |
+| `ftpup install [-config path] [-account user]` | 注册 Windows 服务（自动启动，失败后 5s 重启 ×3，60s 重置计数） |
+| `ftpup uninstall` | 停止并删除 Windows 服务 |
+| `ftpup version` | 打印 version / commit / buildtime |
+
+退出码：`0` 正常，`1` 运行失败，`2` 配置错误，`3` 必需环境变量缺失，`4` 初始化失败。
+
+## 配置
+
+完整示例见 `ftpup.toml.example`。关键项：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `watch.dir` | 必填 | 监控根目录 |
+| `watch.recursive` / `depth` | `true` / `0` | 递归；`depth=0` 不限深度 |
+| `watch.ignore_patterns` | `[".tmp", ".part", ".crdownload", "~$*", ".*"]` | glob；以 `.` 开头且无通配符的按后缀匹配 |
+| `watch.stability_seconds` | `15` | size+mtime 连续不变时长，满足即视为完整 |
+| `watch.scan_interval_seconds` | `5` | 轮询间隔（fsnotify 仅加速） |
+| `watch.include_existing` | `true` | 启动前存量文件是否参与上传 |
+| `watch.ignore_zero_byte` | `true` | 忽略 0 字节文件 |
+| `remote.protocol` | `ftp` | `ftp` / `ftps` / `sftp` |
+| `remote.port` | `0` | `0` = 21 / 21 / 990 / 22 |
+| `remote.auth` | `password` | SFTP 可用 `password` 或 `key` |
+| `remote.base_path` | 必填 | 远程基路径 |
+| `remote.exist_policy` | `skip` | 远程同名不同内容时 `skip` / `overwrite` |
+| `remote.preserve_relative_path` | `false` | 保留本地相对子路径 |
+| `remote.atomic_upload` | `true` | 临时名上传后 rename；失败退化为直接覆盖 |
+| `remote.retries` / `retry_backoff` | `3` / `["5s","30s","2m"]` | 失败重试 |
+| `remote.concurrency` | `2` | 并发上传数，每个 worker 独立连接 |
+| `remote.failed_dir` | 空 | 空 = `<watch>/../ftpup-failed` |
+| `delete.after_upload` | `5m` | 上传成功后延时删除 |
+| `report.batch_size` / `idle_flush` | `50` / `30m` | 批次阈值与空闲兜底 |
+| `smtp.*` | – | 邮件服务器与收件人 |
+
+相对路径（`log_file`、`state_file`、`failed_dir`、`key_path`）相对**配置文件所在目录**解析。
+未知字段、非法值会直接报错退出（退出码 2）。
+
+### 环境变量
+
+口令只从环境变量读取，缺失时启动失败（退出码 3）。变量名由配置决定：
+
+| 变量 | 何时必需 |
+|---|---|
+| `FTPUP_FTP_PASSWORD` | `protocol=ftp/ftps` |
+| `FTPUP_SFTP_PASSWORD` | `protocol=sftp` 且 `auth=password` |
+| `FTPUP_SFTP_KEY_PASSPHRASE` | `protocol=sftp`、`auth=key` 且私钥加密 |
+| `FTPUP_SMTP_PASSWORD` | `smtp.user` 非空 |
+
+## 部署
+
+### Windows 服务
+
+```powershell
+# 以管理员身份运行
+$env:FTPUP_FTP_PASSWORD = "..."
+$env:FTPUP_SMTP_PASSWORD = "..."
+.\bin\ftpup.exe install -config C:\ftpup\ftpup.toml
+Start-Service ftpup
+Get-Service ftpup
+.\bin\ftpup.exe uninstall
+```
+
+注意：注册表/服务环境变量需要在**系统环境变量**中设置（服务控制管理器不会继承当前
+PowerShell 会话的临时变量）。可用 `setx /M FTPUP_FTP_PASSWORD "..."` 或“系统属性 →
+环境变量”。`-account DOMAIN\user` 可指定运行账户。
+
+### systemd (Ubuntu)
+
+```bash
+sudo useradd --system --no-create-home ftpup
+sudo install -d -o ftpup -g ftpup /etc/ftpup /var/lib/ftpup
+sudo install -m 0755 bin/ftpup /usr/local/bin/ftpup
+sudo install -m 0644 deploy/ftpup.service /etc/systemd/system/ftpup.service
+sudo install -m 0600 ftpup.toml /etc/ftpup/ftpup.toml
+sudo install -m 0600 ftpup.env.example /etc/ftpup/ftpup.env   # 填入真实口令
+sudo systemctl daemon-reload
+sudo systemctl enable --now ftpup
+sudo systemctl status ftpup
+```
+
+`SIGTERM`/`SIGINT` 触发优雅关闭：停止接受新任务，等待在途上传最多 30s，按配置 flush
+最后一封邮件，写状态后退出。
+
+## 运行机制
+
+1. **扫描**：每 `scan_interval_seconds` 轮询一次（fsnotify 事件仅触发提前扫描）。文件
+   size 与 mtime 连续 `stability_seconds` 不变才进入上传队列。存量文件以 mtime 作为
+   稳定起点，因此老的存量文件可立即上传。
+2. **上传**：`base_path` +（可选相对子路径）+ 文件名。上传前 `Stat` 远程：size 相同且
+   mtime 差 ≤ 容差 → `skipped_same`；否则按 `exist_policy` 记 `skipped_exists` 或覆盖。
+   `atomic_upload` 先传临时名再 rename，rename 不支持时退化为直接覆盖并再次校验 size。
+3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，保留相对路径，
+   同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
+4. **删除**：上传成功类结果（ok/skipped/overwritten）写入 `pending_delete`，到
+   `after_upload` 后删除本地文件；失败按 `retry_interval` 重试并将警告并入下一封邮件。
+5. **批次**：待上报队列持久化；达到 `batch_size` 或空闲 `idle_flush` 或关闭时 flush。
+   邮件失败按 1m/5m/15m 退避，最多 5 次，之后合并进后续批次（不丢数据）。
+6. **状态**：JSON 原子写（tmp → fsync → rename），损坏时备份为
+   `*.corrupt-<ts>` 并以空状态启动；重启恢复待删除 / 待上报 / 批次号。
+
+## 日志与排障
+
+- 文件日志默认 `logs/ftpup.log`，10MB × 5 轮转；级别 `debug|info|warn|error`。
+- Windows 服务日志还会出现在“事件查看器 → Windows 日志 → 应用程序”。
+- 常见问题：
+  - 退出码 2：配置语法/未知字段/非法值。检查报错中的字段名。
+  - 退出码 3：缺少环境变量。报错会给出变量名。
+  - 文件一直不上传：确认没有命中 ignore 规则、不是 0 字节、已稳定满
+    `stability_seconds`；看日志中的 `scan` / `fsnotify` 输出。
+  - 上传后本地未删除：文件在 `pending_delete` 中等待 `after_upload`；删除失败会在日志
+    与下一封邮件中提示。
+  - 文件移到 `failed_dir`：查看批次邮件或日志中的错误；修复后把文件移回 watch dir 即可。
+- 密码不会写入配置文件、日志、邮件或进程参数；日志中出现的已注册口令会被替换为 `***`。
+
+## 已知限制
+
+- Windows 下仅按命名规则忽略隐藏文件（不读取隐藏属性）。
+- 按决策跳过 SFTP host key 与 FTPS 证书校验，仅适用于受控网络。
+- FTP 使用被动模式；`passive=false` 暂未实现（该字段保留）。
+- 完整性判定基于 size+mtime，写入方长时间暂停后继续写可能被误判。
+- 无 HTTP 状态端点、无配置热加载、当前仅一个生效远程目标。
+
+## 构建与测试
+
+```bash
+make build       # bin/ftpup
+make test        # go test ./...
+make vet         # go vet ./...
+make dist        # dist/ 下 windows/amd64、linux/amd64、linux/arm64
+```
+
+Windows PowerShell 等价：`.\build.ps1 build|test|vet|dist`。
+
+## 验收对照（spec 第 10 节）
+
+自动化覆盖：
+
+| AC | 覆盖 |
+|---|---|
+| AC1/AC2 | `internal/scanner` 稳定性窗口测试；`internal/app` 端到端 |
+| AC3/AC4/AC5 | `internal/app` skipped_same / skipped_exists / overwrite 测试 |
+| AC6/AC7 | `internal/app` 重试耗尽与 failed 目录（含时间戳后缀）测试；上传层停滞看门狗 |
+| AC8 | `internal/app` 延时删除测试 |
+| AC9/AC10/AC11 | `internal/mailer` 批次格式；`internal/app` 批次/状态恢复逻辑 |
+| AC12 | `internal/config` 缺失环境变量测试 |
+| AC15 | lumberjack 配置（10MB × 5） |
+| AC16 | 配置/日志/邮件不含口令；日志脱敏 |
+
+手工项：
+
+- AC13：Windows 上 `ftpup install` → `Start-Service ftpup` → 停止后确认按恢复策略重启 →
+  `ftpup uninstall`。
+- AC14：Ubuntu 上 `systemd-analyze verify deploy/ftpup.service`，`systemctl start/stop`，
+  确认 `SIGTERM` 优雅关闭。
+- 内存抽查：空载 `Get-Process ftpup` / `ps -o rss` 常驻 <30MB。

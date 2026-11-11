@@ -1,0 +1,66 @@
+# ftpup example configuration.
+# Copy to ftpup.toml and edit. Passwords never belong in this file; see
+# ftpup.env.example and the environment variable names below.
+
+[general]
+timezone        = ""                  # empty = system local; e.g. "Asia/Shanghai"
+log_file        = "logs/ftpup.log"    # relative to this file's directory
+log_level       = "info"              # debug|info|warn|error
+log_max_size_mb = 10
+log_max_backups = 5
+state_file      = "ftpup.state.json"
+
+[watch]
+dir                   = "D:/data/inbox"  # required
+recursive             = true
+depth                 = 0                # 0 = unlimited
+ignore_patterns       = [".tmp", ".part", ".crdownload", "~$*", ".*"]
+stability_seconds     = 15
+scan_interval_seconds = 5
+include_existing      = true
+ignore_zero_byte      = true
+
+[remote]
+protocol                = "ftp"          # ftp|ftps|sftp
+host                    = "ftp.example.com"
+port                    = 0              # 0 = protocol default (21/21/990/22)
+user                    = "backup"
+auth                    = "password"     # password|key (sftp only)
+password_env            = "FTPUP_FTP_PASSWORD"
+key_path                = ""
+key_passphrase_env      = "FTPUP_SFTP_KEY_PASSPHRASE"
+host_key_check          = "skip"
+base_path               = "/upload/inbox"
+passive                 = true
+tls                     = "explicit"     # explicit|implicit (ftps only)
+insecure_skip_verify    = true
+exist_policy            = "skip"         # skip|overwrite
+preserve_relative_path  = false
+atomic_upload           = true
+mtime_tolerance_seconds = 2
+connect_timeout_seconds = 15
+stall_timeout_seconds   = 60
+retries                 = 3
+retry_backoff           = ["5s", "30s", "2m"]
+concurrency             = 2
+failed_dir              = ""             # empty = <watch dir>/../ftpup-failed
+
+[delete]
+after_upload   = "5m"
+retry_interval = "1m"
+
+[report]
+batch_size        = 50
+idle_flush        = "30m"
+flush_on_shutdown = true
+csv_attachment    = true
+
+[smtp]
+host           = "smtp.example.com"
+port           = 587
+mode           = "starttls"              # starttls|tls|plain
+user           = "backup@example.com"
+password_env   = "FTPUP_SMTP_PASSWORD"
+from           = "backup@example.com"
+to             = ["ops@example.com"]
+subject_prefix = "[ftpup]"
