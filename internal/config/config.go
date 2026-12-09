@@ -119,6 +119,10 @@ type Report struct {
 	IdleFlush       Duration `toml:"idle_flush"`
 	FlushOnShutdown bool     `toml:"flush_on_shutdown"`
 	CSVAttachment   bool     `toml:"csv_attachment"`
+	// Delivery selects how batch summaries leave the daemon:
+	// "log" (default) writes the summary body to the log file; "email"
+	// sends it over SMTP as before.
+	Delivery string `toml:"delivery"`
 }
 
 type History struct {
@@ -195,6 +199,7 @@ func Defaults() *Config {
 			IdleFlush:       Duration(30 * time.Minute),
 			FlushOnShutdown: true,
 			CSVAttachment:   true,
+			Delivery:        "log",
 		},
 		History: History{
 			RetentionDays: 0,
@@ -393,6 +398,11 @@ func (c *Config) validate() error {
 	if c.Report.IdleFlush.D() <= 0 {
 		return fmt.Errorf("report.idle_flush must be > 0")
 	}
+	switch c.Report.Delivery {
+	case "log", "email":
+	default:
+		return fmt.Errorf("report.delivery: invalid %q (log|email)", c.Report.Delivery)
+	}
 	if c.History.RetentionDays < 0 {
 		return fmt.Errorf("history.retention_days must be >= 0")
 	}
@@ -409,19 +419,22 @@ func (c *Config) validate() error {
 		return fmt.Errorf("general.log_max_backups must be >= 0")
 	}
 
-	if strings.TrimSpace(c.SMTP.Host) == "" {
-		return fmt.Errorf("smtp.host is required")
-	}
-	if c.SMTP.Port < 1 || c.SMTP.Port > 65535 {
-		return fmt.Errorf("smtp.port: invalid %d", c.SMTP.Port)
-	}
-	switch c.SMTP.Mode {
-	case "starttls", "tls", "plain":
-	default:
-		return fmt.Errorf("smtp.mode: invalid %q (starttls|tls|plain)", c.SMTP.Mode)
-	}
-	if len(c.SMTP.To) == 0 {
-		return fmt.Errorf("smtp.to must contain at least one address")
+	// SMTP settings are only required when reports are delivered by e-mail.
+	if c.Report.Delivery == "email" {
+		if strings.TrimSpace(c.SMTP.Host) == "" {
+			return fmt.Errorf("smtp.host is required")
+		}
+		if c.SMTP.Port < 1 || c.SMTP.Port > 65535 {
+			return fmt.Errorf("smtp.port: invalid %d", c.SMTP.Port)
+		}
+		switch c.SMTP.Mode {
+		case "starttls", "tls", "plain":
+		default:
+			return fmt.Errorf("smtp.mode: invalid %q (starttls|tls|plain)", c.SMTP.Mode)
+		}
+		if len(c.SMTP.To) == 0 {
+			return fmt.Errorf("smtp.to must contain at least one address")
+		}
 	}
 	return nil
 }
@@ -459,7 +472,7 @@ func (c *Config) ResolveSecrets() (*Secrets, error) {
 		}
 	}
 
-	if c.SMTP.User != "" {
+	if c.Report.Delivery == "email" && c.SMTP.User != "" {
 		name := c.SMTP.PasswordEnv
 		if name == "" {
 			name = "FTPUP_SMTP_PASSWORD"

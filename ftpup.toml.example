@@ -53,11 +53,13 @@ retry_interval = "1m"
 batch_size        = 50
 idle_flush        = "30m"
 flush_on_shutdown = true
-csv_attachment    = true
+csv_attachment    = true   # 仅 delivery = "email" 时生效（附件）
+delivery           = "log" # log|email：批次汇总写入日志或发送邮件
 
 [history]
 retention_days = 0                       # 0 = keep reported history forever
 
+# 仅 report.delivery = "email" 时需要；delivery = "log" 时可整段删除。
 [smtp]
 host           = "smtp.example.com"
 port           = 587

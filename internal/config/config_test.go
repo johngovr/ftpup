@@ -65,10 +65,57 @@ func TestLoadDefaultsAndPaths(t *testing.T) {
 	if cfg.General.StateDB != filepath.Join(filepath.Dir(p), "ftpup.state.db") {
 		t.Fatalf("state db not resolved: %s", cfg.General.StateDB)
 	}
+	if cfg.Report.Delivery != "log" {
+		t.Fatalf("report delivery = %q, want log", cfg.Report.Delivery)
+	}
 	wantFailed := filepath.Join(filepath.Dir(watch), "ftpup-failed")
 	if cfg.Remote.FailedDir != wantFailed {
 		t.Fatalf("failed dir = %s, want %s", cfg.Remote.FailedDir, wantFailed)
 	}
+}
+
+func TestReportDelivery(t *testing.T) {
+	watch := filepath.ToSlash(testutil.TempDir(t))
+	base := strings.ReplaceAll(`[watch]
+dir = "%WATCH%"
+
+[remote]
+host = "example.com"
+user = "backup"
+`, "%WATCH%", watch)
+
+	t.Run("log default needs no smtp", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, base))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Report.Delivery != "log" {
+			t.Fatalf("delivery = %q", cfg.Report.Delivery)
+		}
+	})
+
+	t.Run("log explicit needs no smtp", func(t *testing.T) {
+		body := base + "\n[report]\ndelivery = \"log\"\n"
+		if _, err := Load(writeConfig(t, body)); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+	})
+
+	t.Run("email requires smtp", func(t *testing.T) {
+		body := base + "\n[report]\ndelivery = \"email\"\n"
+		_, err := Load(writeConfig(t, body))
+		if err == nil || !strings.Contains(err.Error(), "smtp.host is required") {
+			t.Fatalf("want smtp.host error, got %v", err)
+		}
+	})
+
+	t.Run("bad delivery", func(t *testing.T) {
+		body := base + "\n[report]\ndelivery = \"post\"\n"
+		_, err := Load(writeConfig(t, body))
+		if err == nil || !strings.Contains(err.Error(), "report.delivery") {
+			t.Fatalf("want report.delivery error, got %v", err)
+		}
+	})
 }
 
 func TestLoadUnknownField(t *testing.T) {

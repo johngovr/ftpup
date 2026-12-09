@@ -11,3 +11,7 @@ The five canonical triage labels: `needs-triage`, `needs-info`, `ready-for-agent
 ### Domain docs
 
 Single-context: `GLOSSARY.md` plus `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+## 具体执行规则
+
+1. 无明确指令前，无论是build 还是 plan 模式 不准编码； 

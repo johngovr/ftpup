@@ -1,7 +1,9 @@
 package mailer
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +44,43 @@ func TestBuildBody(t *testing.T) {
 	if HumanSize(1200) != "1.2 KB" {
 		t.Fatalf("human size = %s", HumanSize(1200))
 	}
+}
+
+func TestLogMailerSend(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	l := &fakeLogSink{mu: &mu, lines: &lines}
+	m := NewLogMailer(l)
+
+	b := Batch{Seq: 4, Items: items(), PendingDelete: 2, RemoteURL: "ftp://backup@host:21/upload",
+		Warnings: []string{"删除失败 x"}}
+	if err := m.Send(b); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	body := strings.Join(lines, "\n")
+	for _, want := range []string{
+		"批次 #4",
+		"远程目标: ftp://backup@host:21/upload",
+		"统计: 成功 3 (含跳过 2) / 失败 1 / 待删除 2",
+		"警告:",
+		"  - 删除失败 x",
+		"a.csv",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("log output missing %q:\n%s", want, body)
+		}
+	}
+}
+
+type fakeLogSink struct {
+	mu    *sync.Mutex
+	lines *[]string
+}
+
+func (f *fakeLogSink) Infof(format string, args ...any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	*f.lines = append(*f.lines, fmt.Sprintf(format, args...))
 }
 
 func TestBuildCSV(t *testing.T) {

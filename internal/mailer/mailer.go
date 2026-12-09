@@ -78,6 +78,29 @@ func Counts(items []state.ReportItem) (ok, fail int) {
 	return ok, fail
 }
 
+// LogSink is the subset of logging.Logger used by LogMailer.
+type LogSink interface {
+	Infof(format string, args ...any)
+}
+
+// LogMailer writes batch summaries to a log sink instead of sending e-mail.
+// The rendered body is identical to the e-mail body; the CSV attachment has
+// no meaning in a plain-text log and is ignored.
+type LogMailer struct {
+	log LogSink
+}
+
+// NewLogMailer builds a LogMailer writing to log.
+func NewLogMailer(log LogSink) *LogMailer {
+	return &LogMailer{log: log}
+}
+
+// Send writes the batch summary body to the log.
+func (m *LogMailer) Send(b Batch) error {
+	m.log.Infof("%s", BuildBody(b))
+	return nil
+}
+
 // Build renders the full RFC 5322 message with an optional CSV attachment.
 func Build(from string, to []string, subject string, b Batch) ([]byte, error) {
 	body := BuildBody(b)

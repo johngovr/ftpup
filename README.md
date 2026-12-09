@@ -1,8 +1,10 @@
 # ftpup
 
 目录监控上传守护进程：监控本地目录，等待文件“完整写入”后，通过 FTP / FTPS / SFTP
-上传到远程路径，按策略处理已存在文件，上传成功延时删除本地文件，并按批次通过 SMTP
-发送汇总邮件（正文 + CSV 附件）。常驻运行，支持 Windows 服务与 systemd。
+上传到远程路径，按策略处理已存在文件，上传成功延时删除本地文件，并按批次输出汇总
+报告——默认直接写入日志（`report.delivery = "log"`），可选改为 SMTP 邮件
+（`report.delivery = "email"`，正文 + CSV 附件）。常驻运行，支持 Windows 服务与
+systemd。
 
 对应文档：`.scratch/ftpup-daemon/spec.md`、`.scratch/ftpup-daemon/plan.md`。
 
@@ -11,9 +13,8 @@
 ```powershell
 # 1. 准备配置与口令
 Copy-Item ftpup.toml.example ftpup.toml
-# 编辑 ftpup.toml 中的 watch.dir / remote / smtp
+# 编辑 ftpup.toml 中的 watch.dir / remote（默认 report.delivery = "log"，无需 SMTP）
 $env:FTPUP_FTP_PASSWORD = "..."
-$env:FTPUP_SMTP_PASSWORD = "..."
 
 # 2. 构建并前台运行
 go build -o bin/ftpup.exe ./cmd/ftpup
@@ -27,7 +28,7 @@ Linux：
 
 ```bash
 CGO_ENABLED=0 go build -o bin/ftpup ./cmd/ftpup
-FTPUP_FTP_PASSWORD=... FTPUP_SMTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.toml
+FTPUP_FTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.toml
 ```
 
 ## 子命令
@@ -66,8 +67,10 @@ FTPUP_FTP_PASSWORD=... FTPUP_SMTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.t
 | `remote.failed_dir` | 空 | 空 = `<watch>/../ftpup-failed` |
 | `delete.after_upload` | `5m` | 上传成功后延时删除 |
 | `report.batch_size` / `idle_flush` | `50` / `30m` | 批次阈值与空闲兜底 |
+| `report.delivery` | `log` | 批次汇总的输出去向：`log` 写日志；`email` 走 SMTP |
+| `report.csv_attachment` | `true` | 邮件附件 CSV（仅 `delivery = "email"` 生效） |
 | `history.retention_days` | `0` | 已上报历史的保留天数；`0` = 永久，未上报记录永不清理 |
-| `smtp.*` | – | 邮件服务器与收件人 |
+| `smtp.*` | – | 邮件服务器与收件人（仅 `report.delivery = "email"` 时必填） |
 
 相对路径（`log_file`、`state_db`、`failed_dir`、`key_path`）相对**配置文件所在目录**解析。
 未知字段、非法值会直接报错退出（退出码 2）。
@@ -81,7 +84,7 @@ FTPUP_FTP_PASSWORD=... FTPUP_SMTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.t
 | `FTPUP_FTP_PASSWORD` | `protocol=ftp/ftps` |
 | `FTPUP_SFTP_PASSWORD` | `protocol=sftp` 且 `auth=password` |
 | `FTPUP_SFTP_KEY_PASSPHRASE` | `protocol=sftp`、`auth=key` 且私钥加密 |
-| `FTPUP_SMTP_PASSWORD` | `smtp.user` 非空 |
+| `FTPUP_SMTP_PASSWORD` | `report.delivery = "email"` 且 `smtp.user` 非空 |
 
 ## 部署
 
@@ -90,7 +93,6 @@ FTPUP_FTP_PASSWORD=... FTPUP_SMTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.t
 ```powershell
 # 以管理员身份运行
 $env:FTPUP_FTP_PASSWORD = "..."
-$env:FTPUP_SMTP_PASSWORD = "..."
 .\bin\ftpup.exe install -config C:\ftpup\ftpup.toml
 Start-Service ftpup
 Get-Service ftpup
@@ -116,7 +118,7 @@ sudo systemctl status ftpup
 ```
 
 `SIGTERM`/`SIGINT` 触发优雅关闭：停止接受新任务，等待在途上传最多 30s，按配置 flush
-最后一封邮件，写状态后退出。
+最后一期报告，写状态后退出。
 
 ## 运行机制
 
@@ -129,11 +131,13 @@ sudo systemctl status ftpup
 3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，保留相对路径，
    同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
 4. **删除**：上传成功类结果（ok/skipped/overwritten）写入 `pending_delete`，到
-   `after_upload` 后删除本地文件；失败按 `retry_interval` 重试并将警告并入下一封邮件。
+   `after_upload` 后删除本地文件；失败按 `retry_interval` 重试并将警告并入下一批报告。
 5. **批次**：待上报队列持久化；达到 `batch_size` 或空闲 `idle_flush` 或关闭时 flush。
-   邮件失败按 1m/5m/15m 退避，最多 5 次，之后合并进后续批次（不丢数据）。
+   报告正文两种模式完全一致；`delivery = "email"` 时邮件发送失败按 1m/5m/15m 退避，
+   最多 5 次，之后合并进后续批次（不丢数据）；`delivery = "log"` 时 CSV 附件不适用，
+   仅输出正文。
 6. **状态与历史**：运行状态与上传历史存入 SQLite（默认 `ftpup.state.db`）。
-   每个文件的最终结果写一行 `upload_record`；批次邮件发送成功后才标记
+   每个文件的最终结果写一行 `upload_record`；批次报告发出后才标记
    `reported_at`，历史不删除。`pending_delete` / `batch_seq` 同库持久化；数据库
    损坏时备份为 `*.corrupt-<ts>` 并以空库启动。
 
@@ -147,8 +151,8 @@ sudo systemctl status ftpup
   - 文件一直不上传：确认没有命中 ignore 规则、不是 0 字节、已稳定满
     `stability_seconds`；看日志中的 `scan` / `fsnotify` 输出。
   - 上传后本地未删除：文件在 `pending_delete` 中等待 `after_upload`；删除失败会在日志
-    与下一封邮件中提示。
-  - 文件移到 `failed_dir`：查看批次邮件或日志中的错误；修复后把文件移回 watch dir 即可。
+    与下一批报告中提示。
+  - 文件移到 `failed_dir`：查看批次报告或日志中的错误；修复后把文件移回 watch dir 即可。
 - 密码不会写入配置文件、日志、邮件或进程参数；日志中出现的已注册口令会被替换为 `***`。
 
 ## 已知限制
@@ -169,7 +173,8 @@ make vet         # go vet ./...
 make dist        # dist/ 下 windows/amd64、linux/amd64、linux/arm64
 ```
 
-Windows PowerShell 等价：`.\build.ps1 build|test|vet|dist`。
+Windows PowerShell 等价：`.\build.ps1 build|test|vet|dist`。Linux shell 等价：
+`./build.sh build|test|vet|clean|dist`（版本号注入与交叉编译与 build.ps1 一致）。
 
 ## 验收对照（spec 第 10 节）
 

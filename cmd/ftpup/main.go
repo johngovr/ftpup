@@ -115,7 +115,14 @@ func cmdRun(args []string) int {
 		}
 	}()
 
-	a := app.New(cfg, store, uploader.NewFactory(cfg.Remote, secrets), mailer.New(cfg.SMTP, secrets.SMTPPassword), log)
+	var mail app.Mailer
+	switch cfg.Report.Delivery {
+	case "email":
+		mail = mailer.New(cfg.SMTP, secrets.SMTPPassword)
+	default: // "log"
+		mail = mailer.NewLogMailer(log)
+	}
+	a := app.New(cfg, store, uploader.NewFactory(cfg.Remote, secrets), mail, log)
 	err = service.Run(service.Name, func(ctx context.Context) error {
 		return a.Run(ctx)
 	})
