@@ -46,7 +46,8 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
 | exist policy | 远程已存在时的处理策略：skip / overwrite |
 | batch | 累积待上报结果，达到 batch_size 或空闲超时后发送一封邮件 |
 | failed dir | 重试耗尽后文件的归档目录（watch dir 的兄弟目录） |
-| state file | 持久化运行状态（待删除、待上报、批次号） |
+| state database | 持久化运行状态与上传历史的 SQLite 数据库（待删除、待上报、批次号、历史） |
+| upload history | 每个文件最终上传结果的永久记录（文件名、大小、状态、远程路径、目标、耗时、错误、批次号） |
 
 ## 4. 决策记录
 
@@ -63,7 +64,7 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
 | D9 | 重试耗尽后将文件移入 failed 目录（兄弟目录），保留相对路径，同名加时间戳 |
 | D10 | 上传成功起算 5m 后删除本地文件；删除仅针对本地源文件 |
 | D11 | 批次 = 成功+失败条数达到 N（默认 50），或空闲 30m 兜底；关闭时 flush |
-| D12 | 状态原子写 JSON 文件；重启恢复待删除/待上报/批次号 |
+| D12 | 状态与上传历史存入 SQLite；重启恢复待删除/待上报/批次号，历史永久保留（默认） |
 | D13 | 口令仅通过环境变量提供，缺失则启动失败（fail fast） |
 | D14 | 并发上传默认 2，流式传输，不整文件入内存；常驻内存目标 <30MB |
 | D15 | 日志文件轮转 10MB × 5；不做 HTTP 端点；不做热加载 |
@@ -76,7 +77,7 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
 ### FR-1 配置加载
 
 1. `run/install` 接受 `-config <path>`，默认当前目录 `ftpup.toml`。
-2. 相对路径（日志、状态文件、failed_dir）相对**配置文件所在目录**解析。
+2. 相对路径（日志、状态数据库、failed_dir）相对**配置文件所在目录**解析。
 3. 所有配置项校验；未知字段报错；非法值（负数超时、空 dir 等）报错退出码 2。
 4. 必需环境变量缺失时报错并明确指出变量名，退出码 3。
 
@@ -130,13 +131,15 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
    在后续批次中合并上报（不丢数据）。
 5. 邮件内容：主题 `[ftpup] 批次 #<seq> 成功 <ok> / 失败 <fail>`；
    正文纯文本汇总 + 明细表；`csv_attachment=true` 时附 CSV（UTF-8 BOM，Excel 友好）。
-6. 发送成功后 `batch_seq++`，清空队列，建议立即写状态。
+6. 发送成功后 `batch_seq++`，给待上报历史行写入 `batch_seq` / `reported_at`，历史不删除。
 
 ### FR-7 状态与恢复
 
-1. 状态文件原子写：写 `*.tmp` → fsync → rename，进程内互斥。
-2. 启动加载状态；损坏时备份为 `.corrupt-<ts>` 并以空状态启动并告警。
-3. 启动时对 `pending_delete` 校验文件是否仍存在；对 `pending_report` 直接沿用。
+1. 运行状态与上传历史存入 SQLite（`general.state_db`，默认 `ftpup.state.db`）。
+2. `upload_record` 同时承担待上报队列与永久历史：`reported_at IS NULL` 为待上报。
+3. 启动加载数据库；损坏时备份为 `.corrupt-<ts>` 并以空库启动并告警。
+4. 启动时对 `pending_delete` 校验文件是否仍存在；待上报记录直接沿用。
+5. `history.retention_days > 0` 时定期清理已上报的旧历史；未上报记录永不清理。
 
 ### FR-8 生命周期
 
@@ -164,7 +167,7 @@ log_file        = "logs/ftpup.log"    # 相对配置文件目录
 log_level       = "info"              # debug|info|warn|error
 log_max_size_mb = 10
 log_max_backups = 5
-state_file      = "ftpup.state.json"
+state_db        = "ftpup.state.db"    # SQLite state/history database
 
 [watch]
 dir                     = ""          # 必填
@@ -211,6 +214,9 @@ idle_flush        = "30m"
 flush_on_shutdown = true
 csv_attachment    = true
 
+[history]
+retention_days = 0                     # 0=永久；只清理已上报记录
+
 [smtp]
 host          = ""                    # 必填
 port          = 587
@@ -231,25 +237,25 @@ subject_prefix = "[ftpup]"
 | `FTPUP_SFTP_KEY_PASSPHRASE` | protocol=sftp、auth=key 且私钥加密 |
 | `FTPUP_SMTP_PASSWORD` | smtp.user 非空 |
 
-## 7. 状态文件规格
+## 7. 状态数据库规格
 
-```json
-{
-  "version": 1,
-  "batch_seq": 12,
-  "pending_delete": [
-    {"path": "D:/data/inbox/a.csv", "uploaded_at": "2026-11-10T15:20:00+08:00", "attempts": 0}
-  ],
-  "pending_report": [
-    {"path": "D:/data/inbox/b.bin", "size": 4194304, "status": "failed",
-     "remote_path": "", "started_at": "2026-11-10T15:21:00+08:00",
-     "finished_at": "2026-11-10T15:23:10+08:00", "attempts": 3,
-     "error": "stall timeout after 60s"}
-  ]
-}
+SQLite 数据库（`general.state_db`，默认 `ftpup.state.db`），`PRAGMA user_version = 1`。
+
+```sql
+meta(name TEXT PRIMARY KEY, value TEXT NOT NULL)          -- batch_seq 等
+pending_delete(path TEXT PRIMARY KEY, uploaded_at INTEGER, attempts INTEGER)
+upload_record(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  local_path TEXT, file_name TEXT, size INTEGER, mtime_ms INTEGER,
+  status TEXT, remote_path TEXT, target TEXT,
+  started_at INTEGER, finished_at INTEGER, attempts INTEGER, error TEXT,
+  batch_seq INTEGER, reported_at INTEGER, created_at INTEGER
+)
 ```
 
-`status` 取值：`ok` | `skipped_same` | `skipped_exists` | `overwritten` | `failed`。
+时间列存 Unix 毫秒。`upload_record.reported_at IS NULL` 表示待上报；批次成功后写入
+`batch_seq` / `reported_at`，历史保留。`status` 取值：
+`ok` | `skipped_same` | `skipped_exists` | `overwritten` | `failed`。
 
 ## 8. 邮件规格
 

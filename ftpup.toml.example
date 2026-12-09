@@ -8,7 +8,7 @@ log_file        = "logs/ftpup.log"    # relative to this file's directory
 log_level       = "info"              # debug|info|warn|error
 log_max_size_mb = 10
 log_max_backups = 5
-state_file      = "ftpup.state.json"
+state_db        = "ftpup.state.db"    # SQLite state/history database
 
 [watch]
 dir                   = "D:/data/inbox"  # required
@@ -54,6 +54,9 @@ batch_size        = 50
 idle_flush        = "30m"
 flush_on_shutdown = true
 csv_attachment    = true
+
+[history]
+retention_days = 0                       # 0 = keep reported history forever
 
 [smtp]
 host           = "smtp.example.com"

@@ -66,9 +66,10 @@ FTPUP_FTP_PASSWORD=... FTPUP_SMTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.t
 | `remote.failed_dir` | 空 | 空 = `<watch>/../ftpup-failed` |
 | `delete.after_upload` | `5m` | 上传成功后延时删除 |
 | `report.batch_size` / `idle_flush` | `50` / `30m` | 批次阈值与空闲兜底 |
+| `history.retention_days` | `0` | 已上报历史的保留天数；`0` = 永久，未上报记录永不清理 |
 | `smtp.*` | – | 邮件服务器与收件人 |
 
-相对路径（`log_file`、`state_file`、`failed_dir`、`key_path`）相对**配置文件所在目录**解析。
+相对路径（`log_file`、`state_db`、`failed_dir`、`key_path`）相对**配置文件所在目录**解析。
 未知字段、非法值会直接报错退出（退出码 2）。
 
 ### 环境变量
@@ -131,8 +132,10 @@ sudo systemctl status ftpup
    `after_upload` 后删除本地文件；失败按 `retry_interval` 重试并将警告并入下一封邮件。
 5. **批次**：待上报队列持久化；达到 `batch_size` 或空闲 `idle_flush` 或关闭时 flush。
    邮件失败按 1m/5m/15m 退避，最多 5 次，之后合并进后续批次（不丢数据）。
-6. **状态**：JSON 原子写（tmp → fsync → rename），损坏时备份为
-   `*.corrupt-<ts>` 并以空状态启动；重启恢复待删除 / 待上报 / 批次号。
+6. **状态与历史**：运行状态与上传历史存入 SQLite（默认 `ftpup.state.db`）。
+   每个文件的最终结果写一行 `upload_record`；批次邮件发送成功后才标记
+   `reported_at`，历史不删除。`pending_delete` / `batch_seq` 同库持久化；数据库
+   损坏时备份为 `*.corrupt-<ts>` 并以空库启动。
 
 ## 日志与排障
 
@@ -155,6 +158,7 @@ sudo systemctl status ftpup
 - FTP 使用被动模式；`passive=false` 暂未实现（该字段保留）。
 - 完整性判定基于 size+mtime，写入方长时间暂停后继续写可能被误判。
 - 无 HTTP 状态端点、无配置热加载、当前仅一个生效远程目标。
+- 无历史查询子命令；上传历史需用 SQLite 工具查看。
 
 ## 构建与测试
 

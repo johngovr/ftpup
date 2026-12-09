@@ -14,6 +14,9 @@
 *.state.json
 *.state.json.tmp
 *.state.json.corrupt-*
+*.state.db
+*.state.db-*
+*.state.db.corrupt-*
 ftpup.toml
 ftpup.env
 

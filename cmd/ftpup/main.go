@@ -104,11 +104,16 @@ func cmdRun(args []string) int {
 	log.Infof("ftpup %s starting (config %s)", version, *cfgPath)
 	log.Infof("watching %s -> %s", cfg.Watch.Dir, cfg.RemoteURL())
 
-	store, err := state.Load(cfg.General.StateFile)
+	store, err := state.Load(cfg.General.StateDB, cfg.General.Location)
 	if err != nil {
 		log.Errorf("load state: %v", err)
 		return exitInit
 	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			log.Errorf("close state: %v", err)
+		}
+	}()
 
 	a := app.New(cfg, store, uploader.NewFactory(cfg.Remote, secrets), mailer.New(cfg.SMTP, secrets.SMTPPassword), log)
 	err = service.Run(service.Name, func(ctx context.Context) error {

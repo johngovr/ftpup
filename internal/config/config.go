@@ -37,6 +37,7 @@ type Config struct {
 	Remote  Remote  `toml:"remote"`
 	Delete  Delete  `toml:"delete"`
 	Report  Report  `toml:"report"`
+	History History `toml:"history"`
 	SMTP    SMTP    `toml:"smtp"`
 
 	// Dir is the directory containing the config file. Relative paths are
@@ -50,7 +51,7 @@ type General struct {
 	LogLevel   string         `toml:"log_level"`
 	LogMaxSize int            `toml:"log_max_size_mb"`
 	LogBackups int            `toml:"log_max_backups"`
-	StateFile  string         `toml:"state_file"`
+	StateDB    string         `toml:"state_db"`
 	Location   *time.Location `toml:"-"`
 }
 
@@ -120,6 +121,11 @@ type Report struct {
 	CSVAttachment   bool     `toml:"csv_attachment"`
 }
 
+type History struct {
+	// RetentionDays <= 0 keeps reported history forever.
+	RetentionDays int `toml:"retention_days"`
+}
+
 type SMTP struct {
 	Host          string   `toml:"host"`
 	Port          int      `toml:"port"`
@@ -149,7 +155,7 @@ func Defaults() *Config {
 			LogLevel:   "info",
 			LogMaxSize: 10,
 			LogBackups: 5,
-			StateFile:  "ftpup.state.json",
+			StateDB:    "ftpup.state.db",
 		},
 		Watch: Watch{
 			Recursive:           true,
@@ -189,6 +195,9 @@ func Defaults() *Config {
 			IdleFlush:       Duration(30 * time.Minute),
 			FlushOnShutdown: true,
 			CSVAttachment:   true,
+		},
+		History: History{
+			RetentionDays: 0,
 		},
 		SMTP: SMTP{
 			Port:          587,
@@ -251,7 +260,10 @@ func (c *Config) normalize() error {
 	}
 
 	c.General.LogFile = c.resolveRelative(c.General.LogFile)
-	c.General.StateFile = c.resolveRelative(c.General.StateFile)
+	if strings.TrimSpace(c.General.StateDB) == "" {
+		c.General.StateDB = "ftpup.state.db"
+	}
+	c.General.StateDB = c.resolveRelative(c.General.StateDB)
 	if c.Remote.KeyPath != "" {
 		c.Remote.KeyPath = c.resolveRelative(c.Remote.KeyPath)
 	}
@@ -380,6 +392,9 @@ func (c *Config) validate() error {
 	}
 	if c.Report.IdleFlush.D() <= 0 {
 		return fmt.Errorf("report.idle_flush must be > 0")
+	}
+	if c.History.RetentionDays < 0 {
+		return fmt.Errorf("history.retention_days must be >= 0")
 	}
 
 	switch c.General.LogLevel {

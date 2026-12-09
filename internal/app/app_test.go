@@ -66,16 +66,17 @@ func testConfig(t *testing.T, watchDir, failedDir string) *config.Config {
 	cfg.SMTP.Host = "smtp.example.com"
 	cfg.SMTP.To = []string{"ops@example.com"}
 	cfg.General.LogFile = filepath.Join(testutil.TempDir(t), "ftpup.log")
-	cfg.General.StateFile = filepath.Join(testutil.TempDir(t), "ftpup.state.json")
+	cfg.General.StateDB = filepath.Join(testutil.TempDir(t), "ftpup.state.db")
 	return cfg
 }
 
 func newTestApp(t *testing.T, cfg *config.Config, fs *uploader.FakeFS) (*App, *state.Store, *fakeMailer) {
 	t.Helper()
-	store, err := state.Load(cfg.General.StateFile)
+	store, err := state.Load(cfg.General.StateDB, cfg.General.Location)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	mail := &fakeMailer{}
 	a := New(cfg, store, fs.Factory(), mail, logging.NewForTest(logging.Error))
 	return a, store, mail
@@ -121,10 +122,18 @@ func TestProcessUploadAndDelayedDelete(t *testing.T) {
 		t.Fatalf("uploads = %d", fs.UploadCount())
 	}
 	a.handleResult(r)
-	if got := len(store.PendingReport()); got != 1 {
+	reports, err := store.PendingReport()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(reports); got != 1 {
 		t.Fatalf("pending report = %d", got)
 	}
-	if got := len(store.PendingDeletes()); got != 1 {
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(deletes); got != 1 {
 		t.Fatalf("pending delete = %d", got)
 	}
 
@@ -138,7 +147,11 @@ func TestProcessUploadAndDelayedDelete(t *testing.T) {
 	if _, err := os.Stat(local); !os.IsNotExist(err) {
 		t.Fatalf("file should be deleted, err=%v", err)
 	}
-	if got := len(store.PendingDeletes()); got != 0 {
+	after, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(after); got != 0 {
 		t.Fatalf("pending delete after cleanup = %d", got)
 	}
 }
@@ -243,10 +256,18 @@ func TestRetriesExhaustedMovesToFailedDir(t *testing.T) {
 		t.Fatalf("expected timestamped failed file, got %v", matches)
 	}
 	a.handleResult(r)
-	if len(store.PendingReport()) != 1 || store.PendingReport()[0].Status != state.StatusFailed {
-		t.Fatalf("pending report = %+v", store.PendingReport())
+	reports, err := store.PendingReport()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(store.PendingDeletes()) != 0 {
+	if len(reports) != 1 || reports[0].Status != state.StatusFailed {
+		t.Fatalf("pending report = %+v", reports)
+	}
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 0 {
 		t.Fatalf("failed upload must not schedule delete")
 	}
 }
@@ -337,7 +358,11 @@ func TestHandleResultOnlyDeletesVerifiedUploads(t *testing.T) {
 
 	want := map[string]bool{"ok.txt": true, "same.txt": true, "overwrote.txt": true}
 	got := map[string]bool{}
-	for _, d := range store.PendingDeletes() {
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range deletes {
 		got[d.Path] = true
 	}
 	for _, tc := range []string{"ok.txt", "same.txt", "overwrote.txt", "exists.txt", "failed.txt"} {

@@ -51,6 +51,7 @@ const (
 	deleteTick    = 10 * time.Second
 	idleTick      = 30 * time.Second
 	mailRetryTick = 5 * time.Second
+	historyTick   = 24 * time.Hour
 	maxMailTries  = 5
 	shutdownGrace = 30 * time.Second
 )
@@ -145,11 +146,14 @@ func (a *App) Run(ctx context.Context) error {
 	defer idleTicker.Stop()
 	mailTicker := time.NewTicker(mailRetryTick)
 	defer mailTicker.Stop()
+	historyTicker := time.NewTicker(historyTick)
+	defer historyTicker.Stop()
 
 	inflight := make(map[string]bool)
 	lastActivity := a.clock.Now()
 	pendingMail := false
 	mailAttempts := 0
+	var pendingMaxID int64
 	var mailRetryAt time.Time
 	shutdown := false
 
@@ -157,29 +161,45 @@ func (a *App) Run(ctx context.Context) error {
 		if pendingMail {
 			return
 		}
-		items := a.store.PendingReport()
+		items, err := a.store.PendingReport()
+		if err != nil {
+			a.log.Errorf("load pending report: %v", err)
+			return
+		}
 		if len(items) == 0 {
+			return
+		}
+		seq, err := a.store.BatchSeq()
+		if err != nil {
+			a.log.Errorf("load batch seq: %v", err)
+			return
+		}
+		deletes, err := a.store.PendingDeletes()
+		if err != nil {
+			a.log.Errorf("load pending deletes: %v", err)
 			return
 		}
 		mailAttempts++
 		batch := mailer.Batch{
-			Seq:           a.store.BatchSeq() + 1,
+			Seq:           seq + 1,
 			Items:         items,
 			Warnings:      a.warningSnapshot(),
-			PendingDelete: len(a.store.PendingDeletes()),
+			PendingDelete: len(deletes),
 			RemoteURL:     a.cfg.RemoteURL(),
 			CSV:           a.cfg.Report.CSVAttachment,
 		}
 		select {
 		case mailReqs <- batch:
 			pendingMail = true
+			pendingMaxID = items[len(items)-1].ID
 		default:
 			mailAttempts--
 		}
 	}
 
 	a.processDeletes(a.clock.Now())
-	if len(a.store.PendingReport()) >= a.cfg.Report.BatchSize {
+	a.pruneHistory()
+	if a.pendingReportLen() >= a.cfg.Report.BatchSize {
 		triggerMail()
 	}
 
@@ -201,17 +221,19 @@ func (a *App) Run(ctx context.Context) error {
 			delete(inflight, r.path)
 			a.handleResult(r)
 			lastActivity = a.clock.Now()
-			if len(a.store.PendingReport()) >= a.cfg.Report.BatchSize {
+			if a.pendingReportLen() >= a.cfg.Report.BatchSize {
 				triggerMail()
 			}
 		case <-deleteTicker.C:
 			a.processDeletes(a.clock.Now())
 		case <-idleTicker.C:
-			if len(a.store.PendingReport()) > 0 &&
+			if a.pendingReportLen() > 0 &&
 				a.clock.Now().Sub(lastActivity) >= a.cfg.Report.IdleFlush.D() {
 				triggerMail()
 			}
 			a.processDeletes(a.clock.Now())
+		case <-historyTicker.C:
+			a.pruneHistory()
 		case <-mailTicker.C:
 			if !pendingMail && mailAttempts > 0 && !mailRetryAt.IsZero() &&
 				!a.clock.Now().Before(mailRetryAt) {
@@ -221,12 +243,16 @@ func (a *App) Run(ctx context.Context) error {
 		case err := <-mailResults:
 			pendingMail = false
 			if err == nil {
-				a.store.CompleteBatch()
-				a.clearWarnings()
-				mailAttempts = 0
-				mailRetryAt = time.Time{}
-				a.save()
-				a.log.Infof("batch #%d sent", a.store.BatchSeq())
+				seq, cerr := a.store.CompleteBatch(pendingMaxID)
+				if cerr != nil {
+					a.log.Errorf("complete batch: %v", cerr)
+				} else {
+					a.clearWarnings()
+					mailAttempts = 0
+					pendingMaxID = 0
+					mailRetryAt = time.Time{}
+					a.log.Infof("batch #%d sent", seq)
+				}
 			} else {
 				a.log.Warnf("batch mail failed (attempt %d/%d): %v", mailAttempts, maxMailTries, err)
 				if mailAttempts < maxMailTries {
@@ -247,13 +273,14 @@ func (a *App) Run(ctx context.Context) error {
 		}
 	}
 
-	a.shutdown(ctx, hardCancel, jobs, &scanWG, &workerWG, results, mailReqs, mailResults, &pendingMail)
+	a.shutdown(ctx, hardCancel, jobs, &scanWG, &workerWG, results, mailReqs, mailResults,
+		&pendingMail, &pendingMaxID)
 	return nil
 }
 
 func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs chan string,
 	scanWG, workerWG *sync.WaitGroup, results chan result,
-	mailReqs chan mailer.Batch, mailResults chan error, pendingMail *bool) {
+	mailReqs chan mailer.Batch, mailResults chan error, pendingMail *bool, pendingMaxID *int64) {
 
 	close(jobs)
 
@@ -282,37 +309,51 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 	close(drainStop)
 	scanWG.Wait()
 
-	if a.cfg.Report.FlushOnShutdown && len(a.store.PendingReport()) > 0 {
+	if a.cfg.Report.FlushOnShutdown {
 		if *pendingMail {
 			select {
 			case err := <-mailResults:
 				*pendingMail = false
 				if err == nil {
-					a.store.CompleteBatch()
-					a.clearWarnings()
-					a.save()
+					if _, cerr := a.store.CompleteBatch(*pendingMaxID); cerr != nil {
+						a.log.Errorf("complete batch: %v", cerr)
+					} else {
+						a.clearWarnings()
+					}
 				}
 			case <-time.After(10 * time.Second):
 			}
 		}
-		if len(a.store.PendingReport()) > 0 {
-			batch := mailer.Batch{
-				Seq:           a.store.BatchSeq() + 1,
-				Items:         a.store.PendingReport(),
-				Warnings:      a.warningSnapshot(),
-				PendingDelete: len(a.store.PendingDeletes()),
-				RemoteURL:     a.cfg.RemoteURL(),
-				CSV:           a.cfg.Report.CSVAttachment,
-			}
-			if err := a.mail.Send(batch); err != nil {
-				a.log.Errorf("final batch mail failed: %v", err)
-			} else {
-				a.store.CompleteBatch()
-				a.clearWarnings()
+		items, err := a.store.PendingReport()
+		if err != nil {
+			a.log.Errorf("load pending report: %v", err)
+		} else if len(items) > 0 {
+			seq, serr := a.store.BatchSeq()
+			deletes, derr := a.store.PendingDeletes()
+			switch {
+			case serr != nil:
+				a.log.Errorf("load batch seq: %v", serr)
+			case derr != nil:
+				a.log.Errorf("load pending deletes: %v", derr)
+			default:
+				batch := mailer.Batch{
+					Seq:           seq + 1,
+					Items:         items,
+					Warnings:      a.warningSnapshot(),
+					PendingDelete: len(deletes),
+					RemoteURL:     a.cfg.RemoteURL(),
+					CSV:           a.cfg.Report.CSVAttachment,
+				}
+				if err := a.mail.Send(batch); err != nil {
+					a.log.Errorf("final batch mail failed: %v", err)
+				} else if _, cerr := a.store.CompleteBatch(items[len(items)-1].ID); cerr != nil {
+					a.log.Errorf("complete batch: %v", cerr)
+				} else {
+					a.clearWarnings()
+				}
 			}
 		}
 	}
-	a.save()
 	a.log.Infof("shutdown complete")
 }
 
@@ -398,9 +439,12 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 			path: local,
 			item: state.ReportItem{
 				Path:       local,
+				FileName:   filepath.Base(local),
 				Size:       info.Size(),
+				ModTime:    info.ModTime(),
 				Status:     status,
 				RemotePath: remote,
+				Target:     a.cfg.RemoteURL(),
 				StartedAt:  start,
 				FinishedAt: a.clock.Now(),
 				Attempts:   attempts,
@@ -418,9 +462,12 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 		path: local,
 		item: state.ReportItem{
 			Path:       local,
+			FileName:   filepath.Base(local),
 			Size:       info.Size(),
+			ModTime:    info.ModTime(),
 			Status:     state.StatusFailed,
 			RemotePath: remote,
+			Target:     a.cfg.RemoteURL(),
 			StartedAt:  start,
 			FinishedAt: a.clock.Now(),
 			Attempts:   attempts,
@@ -475,13 +522,17 @@ func (a *App) handleResult(r result) {
 	if r.item.Path == "" {
 		return
 	}
-	a.store.AddReport(r.item)
+	var deleteAt *time.Time
 	switch r.item.Status {
 	case state.StatusOK, state.StatusOverwritten, state.StatusSkippedSame:
 		// Only delete when the remote copy is known to be our content.
-		a.store.AddPendingDelete(r.item.Path, a.clock.Now())
+		t := a.clock.Now()
+		deleteAt = &t
 	}
-	a.save()
+	if err := a.store.RecordResult(r.item, deleteAt); err != nil {
+		a.log.Errorf("record result for %s: %v", r.item.Path, err)
+		a.scan.Rearm(r.path)
+	}
 }
 
 func (a *App) remotePath(local string) string {
@@ -548,8 +599,12 @@ func copyFile(src, dst string) error {
 }
 
 func (a *App) processDeletes(now time.Time) {
-	changed := false
-	for _, pd := range a.store.PendingDeletes() {
+	pending, err := a.store.PendingDeletes()
+	if err != nil {
+		a.log.Errorf("load pending deletes: %v", err)
+		return
+	}
+	for _, pd := range pending {
 		if now.Sub(pd.UploadedAt) < a.cfg.Delete.AfterUpload.D() {
 			continue
 		}
@@ -559,49 +614,72 @@ func (a *App) processDeletes(now time.Time) {
 		}
 		if _, err := os.Stat(pd.Path); err != nil {
 			if os.IsNotExist(err) {
-				a.store.RemovePendingDelete(pd.Path)
+				if derr := a.store.RemovePendingDelete(pd.Path); derr != nil {
+					a.log.Errorf("remove pending delete %s: %v", pd.Path, derr)
+					continue
+				}
 				delete(a.lastDeleteTry, pd.Path)
-				changed = true
 			}
 			continue
 		}
 		if err := os.Remove(pd.Path); err != nil {
 			a.lastDeleteTry[pd.Path] = now
-			a.store.IncrementDeleteAttempts(pd.Path)
+			if ierr := a.store.IncrementDeleteAttempts(pd.Path); ierr != nil {
+				a.log.Errorf("increment delete attempts %s: %v", pd.Path, ierr)
+			}
 			a.addWarning(fmt.Sprintf("删除失败 %s: %v", pd.Path, err))
 			a.log.Warnf("delete %s failed: %v", pd.Path, err)
-			changed = true
 			continue
 		}
-		a.store.RemovePendingDelete(pd.Path)
+		if derr := a.store.RemovePendingDelete(pd.Path); derr != nil {
+			a.log.Errorf("remove pending delete %s: %v", pd.Path, derr)
+			continue
+		}
 		delete(a.lastDeleteTry, pd.Path)
-		changed = true
 		a.log.Infof("deleted %s after upload", pd.Path)
-	}
-	if changed {
-		a.save()
 	}
 }
 
 func (a *App) recover() {
-	changed := false
-	for _, pd := range a.store.PendingDeletes() {
-		if _, err := os.Stat(pd.Path); os.IsNotExist(err) {
-			a.store.RemovePendingDelete(pd.Path)
-			changed = true
+	pending, err := a.store.PendingDeletes()
+	if err != nil {
+		a.log.Errorf("load pending deletes: %v", err)
+	} else {
+		for _, pd := range pending {
+			if _, err := os.Stat(pd.Path); os.IsNotExist(err) {
+				if derr := a.store.RemovePendingDelete(pd.Path); derr != nil {
+					a.log.Errorf("remove pending delete %s: %v", pd.Path, derr)
+				}
+			}
 		}
 	}
 	for _, w := range a.store.Warnings() {
 		a.log.Warnf("state: %s", w)
 	}
-	if changed {
-		a.save()
-	}
 }
 
-func (a *App) save() {
-	if err := a.store.Save(); err != nil {
-		a.log.Errorf("save state: %v", err)
+func (a *App) pendingReportLen() int {
+	items, err := a.store.PendingReport()
+	if err != nil {
+		a.log.Errorf("load pending report: %v", err)
+		return 0
+	}
+	return len(items)
+}
+
+func (a *App) pruneHistory() {
+	days := a.cfg.History.RetentionDays
+	if days <= 0 {
+		return
+	}
+	cutoff := a.clock.Now().AddDate(0, 0, -days)
+	n, err := a.store.PruneHistory(cutoff)
+	if err != nil {
+		a.log.Errorf("prune history: %v", err)
+		return
+	}
+	if n > 0 {
+		a.log.Infof("pruned %d upload history rows older than %s", n, cutoff.Format(time.RFC3339))
 	}
 }
 

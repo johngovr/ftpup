@@ -62,8 +62,8 @@ func TestLoadDefaultsAndPaths(t *testing.T) {
 	if cfg.General.LogFile != filepath.Join(filepath.Dir(p), "logs", "ftpup.log") {
 		t.Fatalf("log file not resolved: %s", cfg.General.LogFile)
 	}
-	if cfg.General.StateFile != filepath.Join(filepath.Dir(p), "ftpup.state.json") {
-		t.Fatalf("state file not resolved: %s", cfg.General.StateFile)
+	if cfg.General.StateDB != filepath.Join(filepath.Dir(p), "ftpup.state.db") {
+		t.Fatalf("state db not resolved: %s", cfg.General.StateDB)
 	}
 	wantFailed := filepath.Join(filepath.Dir(watch), "ftpup-failed")
 	if cfg.Remote.FailedDir != wantFailed {
@@ -91,6 +91,7 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"bad protocol", inject(minimal, `host = "example.com"`, `protocol = "gopher"`), "remote.protocol"},
 		{"bad retries", inject(minimal, `host = "example.com"`, `retries = 5`), "retry_backoff"},
 		{"bad log level", strings.ReplaceAll(minimal, "%WATCH%", "x") + "\n[general]\nlog_level = \"trace\"\n", "log_level"},
+		{"bad retention", strings.ReplaceAll(minimal, "%WATCH%", "x") + "\n[history]\nretention_days = -1\n", "history.retention_days"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
