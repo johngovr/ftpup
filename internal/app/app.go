@@ -171,6 +171,9 @@ func (a *App) Run(ctx context.Context) error {
 		if len(items) == 0 {
 			return
 		}
+		// A file can appear in several runs before a batch flush; keep
+		// only the newest record per path in the report.
+		items = dedupePendingReport(items)
 		seq, err := a.store.BatchSeq()
 		if err != nil {
 			a.log.Errorf("load batch seq: %v", err)
@@ -671,6 +674,23 @@ func (a *App) recover() {
 	for _, w := range a.store.Warnings() {
 		a.log.Warnf("state: %s", w)
 	}
+}
+
+// dedupePendingReport keeps the newest record per path (items are ordered by
+// ascending id), so a file processed in several runs before a batch flush is
+// reported once, with its latest outcome.
+func dedupePendingReport(items []state.ReportItem) []state.ReportItem {
+	seen := make(map[string]int, len(items)) // path -> index in out
+	out := make([]state.ReportItem, 0, len(items))
+	for _, it := range items {
+		if idx, ok := seen[it.Path]; ok {
+			out[idx] = it
+			continue
+		}
+		seen[it.Path] = len(out)
+		out = append(out, it)
+	}
+	return out
 }
 
 func (a *App) pendingReportLen() int {

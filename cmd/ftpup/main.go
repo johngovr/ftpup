@@ -147,7 +147,7 @@ func cmdRun(args []string) int {
 	default: // "log"
 		mail = mailer.NewLogMailer(log)
 	}
-	a := app.New(cfg, store, uploader.NewFactory(cfg.Remote, secrets), mail, log)
+	a := app.New(cfg, store, uploader.NewFactory(cfg.Remote, secrets, log), mail, log)
 	err = service.Run(service.Name, func(ctx context.Context) error {
 		return a.Run(ctx)
 	})
@@ -195,6 +195,13 @@ func cmdValidate(args []string) int {
 		fmt.Printf("  ignored: %q (%s)\n", it.Value, it.Reason)
 	}
 	fmt.Printf("remote: %s\n", cfg.RemoteURL())
+	if cfg.Remote.OpportunisticTLS() {
+		fmt.Printf("remote encryption: explicit TLS if available (plaintext fallback)\n")
+	} else if cfg.Remote.RequiresTLS() {
+		fmt.Printf("remote encryption: required (%s)\n", cfg.Remote.TLS)
+	} else if cfg.Remote.Protocol == "ftp" {
+		fmt.Printf("remote encryption: none (plaintext FTP)\n")
+	}
 	fmt.Printf("report delivery: %s\n", cfg.Report.Delivery)
 
 	if *checkEnv {

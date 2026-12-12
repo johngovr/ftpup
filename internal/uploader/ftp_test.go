@@ -48,7 +48,7 @@ func TestFTPTargetUploadStatAndMkdir(t *testing.T) {
 	cfg.ConnectTimeoutSeconds = 5
 	cfg.Passive = true
 
-	target := newFTPTarget(cfg, "pass")
+	target := newFTPTarget(cfg, "pass", nil)
 	defer target.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -104,7 +104,7 @@ func TestFTPTargetVerifyDetectsSizeMismatch(t *testing.T) {
 	cfg.User = "user"
 	cfg.ConnectTimeoutSeconds = 5
 
-	target := newFTPTarget(cfg, "pass")
+	target := newFTPTarget(cfg, "pass", nil)
 	defer target.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

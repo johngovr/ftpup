@@ -159,7 +159,10 @@ func (t *sftpTarget) Upload(ctx context.Context, localPath, remotePath string, o
 		return err
 	}
 	if opts.Atomic {
-		temp := remotePath + ".ftpup-tmp-" + tempSuffix()
+		temp := remotePath + ".ftpup-tmp"
+		// Best-effort cleanup of a leftover temp from an earlier interrupted
+		// run; the name is deterministic so a stale temp is recognizable.
+		_ = c.Remove(temp)
 		if err := t.store(ctx, c, localPath, temp, opts); err != nil {
 			_ = c.Remove(temp)
 			return err

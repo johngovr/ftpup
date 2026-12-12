@@ -44,12 +44,18 @@ type Target interface {
 // Factory creates a fresh, independent Target (one per worker).
 type Factory func() (Target, error)
 
+// Logger is the subset of logging.Logger used by upload targets.
+type Logger interface {
+	Debugf(format string, args ...any)
+	Warnf(format string, args ...any)
+}
+
 // NewFactory returns a Factory for the configured protocol.
-func NewFactory(cfg config.Remote, secrets *config.Secrets) Factory {
+func NewFactory(cfg config.Remote, secrets *config.Secrets, log Logger) Factory {
 	return func() (Target, error) {
 		switch cfg.Protocol {
 		case "ftp", "ftps":
-			return newFTPTarget(cfg, secrets.FTPPassword), nil
+			return newFTPTarget(cfg, secrets.FTPPassword, log), nil
 		case "sftp":
 			return newSFTPTarget(cfg, secrets.SFTPPassword, secrets.SFTPKeyPassphrase)
 		default:

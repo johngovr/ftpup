@@ -78,6 +78,8 @@ FTPUP_FTP_PASSWORD=... ./bin/ftpup run
 | `remote.protocol` | `ftp` | `ftp` / `ftps` / `sftp` |
 | `remote.port` | `0` | `0` = 21 / 21 / 990 / 22；非默认端口直接填写 |
 | `remote.auth` | `password` | SFTP 可用 `password` 或 `key` |
+| `remote.tls` | `explicit` | `ftps`：`explicit` / `implicit`（必须加密）；`ftp` 设为 `explicit-if-available` 时优先显式 TLS，仅当服务器以 5xx 拒绝 `AUTH TLS` 时回退明文 |
+| `remote.insecure_skip_verify` | `true` | TLS 证书校验策略；默认跳过（仅用于受控网络） |
 | `remote.base_path` | 必填 | 远程基路径 |
 | `remote.exist_policy` | `skip` | 远程同名不同内容时 `skip` / `overwrite` |
 | `remote.preserve_relative_path` | `false` | 保留本地相对子路径（相对命中的 watch 根） |
@@ -158,10 +160,14 @@ sudo systemctl status ftpup
    队列。存量文件以 mtime 作为稳定起点，因此老的存量文件可立即上传。`include_extensions`
    非空时只接收扩展名匹配的文件。
 2. **上传**：`base_path` +（可选相对子路径）+ 文件名，相对路径按命中的 watch 根计算。
-   上传前 `Stat` 远程：size 相同且 mtime 差 ≤ 容差 → `skipped_same`；否则按
+   `protocol = "ftp"` 且 `tls = "explicit-if-available"` 时先尝试 `AUTH TLS`；仅在服务器
+   以 5xx 明确拒绝时回退明文并记录 WARN，TLS 握手/证书/网络错误不回退。`ftps` 始终
+   强制加密。上传前 `Stat` 远程：size 相同且 mtime 差 ≤ 容差 → `skipped_same`；否则按
    `exist_policy` 记 `skipped_exists` 或覆盖。`atomic_upload` 先传临时名再 rename，
    rename 不支持时退化为直接覆盖并再次校验 size；`verify_retries > 0` 时 size 校验
-   失败会按 0.5s 线性退避重试若干次。
+   失败会按 0.5s 线性退避重试若干次。操作遇到连接级错误（broken pipe/reset/EOF）时
+   丢弃缓存连接、下次操作自动重连；原子上传的临时名固定为 `<远端名>.ftpup-tmp`，
+   上传前先尽力删除同名残留，避免中断运行留下孤儿临时文件。
 3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，保留相对路径，
    同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
 4. **删除**：上传成功类结果（ok/skipped/overwritten）写入 `pending_delete`，到
@@ -193,6 +199,12 @@ sudo systemctl status ftpup
 
 - Windows 下仅按命名规则忽略隐藏文件（不读取隐藏属性）。
 - 按决策跳过 SFTP host key 与 FTPS 证书校验，仅适用于受控网络。
+- `tls = "explicit-if-available"` 是尽力加密：主动攻击者伪造 `AUTH TLS` 的 5xx 响应可
+  诱导回退明文；对安全要求高的场景请使用 `ftps` 强制加密。
+- 连接级错误（broken pipe/reset/EOF）会触发缓存连接失效并重连；极端情况下（服务器
+  静默半开连接）仍可能需要重启进程。
+- FTPS 的 TLS 上限为 1.2：crypto/tls 的 TLS 1.3 大文件上传在某些服务器/网络路径上会
+  得到服务端 426 中断，而 TLS 1.2 传输正常；因此主动将 MaxVersion 限定为 TLS 1.2。
 - FTP 使用被动模式；`passive=false` 暂未实现（该字段保留）。
 - 完整性判定基于 size+mtime，写入方长时间暂停后继续写可能被误判；可调大
   `stability_seconds` 或设置 `min_age_seconds` 降低风险。

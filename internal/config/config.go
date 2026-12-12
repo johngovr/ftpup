@@ -94,6 +94,13 @@ func (w Watch) Roots() []string {
 	return nil
 }
 
+// TLS modes for remote.tls.
+const (
+	TLSExplicit            = "explicit"
+	TLSImplicit            = "implicit"
+	TLSExplicitIfAvailable = "explicit-if-available"
+)
+
 type Remote struct {
 	Protocol              string   `toml:"protocol"`
 	Host                  string   `toml:"host"`
@@ -131,6 +138,23 @@ func (r Remote) StallTimeout() time.Duration {
 }
 func (r Remote) MTIMETolerance() time.Duration {
 	return time.Duration(r.MTIMEToleranceSeconds) * time.Second
+}
+
+// RequiresTLS reports whether the configured protocol mandates TLS.
+func (r Remote) RequiresTLS() bool {
+	return r.Protocol == "ftps"
+}
+
+// OpportunisticTLS reports whether plain FTP should attempt explicit TLS and
+// fall back to plaintext only when the server rejects AUTH TLS.
+func (r Remote) OpportunisticTLS() bool {
+	return r.Protocol == "ftp" && r.TLS == TLSExplicitIfAvailable
+}
+
+// UsesTLS reports whether the connection may carry TLS (required or
+// opportunistic).
+func (r Remote) UsesTLS() bool {
+	return r.RequiresTLS() || r.OpportunisticTLS()
 }
 
 type Delete struct {
@@ -203,7 +227,7 @@ func Defaults() *Config {
 			HostKeyCheck:          "skip",
 			BasePath:              "/",
 			Passive:               true,
-			TLS:                   "explicit",
+			TLS:                   TLSExplicit,
 			InsecureSkipVerify:    true,
 			ExistPolicy:           "skip",
 			PreserveRelativePath:  false,
@@ -426,7 +450,7 @@ func (c *Config) validate() error {
 		switch {
 		case c.Remote.Protocol == "sftp":
 			c.Remote.Port = 22
-		case c.Remote.Protocol == "ftps" && c.Remote.TLS == "implicit":
+		case c.Remote.Protocol == "ftps" && c.Remote.TLS == TLSImplicit:
 			c.Remote.Port = 990
 		default:
 			c.Remote.Port = 21
@@ -454,8 +478,11 @@ func (c *Config) validate() error {
 			return fmt.Errorf("remote.password_env is required")
 		}
 	}
-	if c.Remote.TLS != "explicit" && c.Remote.TLS != "implicit" {
-		return fmt.Errorf("remote.tls: invalid %q (explicit|implicit)", c.Remote.TLS)
+	if c.Remote.TLS != TLSExplicit && c.Remote.TLS != TLSImplicit && c.Remote.TLS != TLSExplicitIfAvailable {
+		return fmt.Errorf("remote.tls: invalid %q (explicit|implicit|explicit-if-available)", c.Remote.TLS)
+	}
+	if c.Remote.TLS == TLSExplicitIfAvailable && c.Remote.Protocol != "ftp" {
+		return fmt.Errorf("remote.tls=explicit-if-available is only supported for protocol=ftp")
 	}
 	if c.Remote.ExistPolicy != "skip" && c.Remote.ExistPolicy != "overwrite" {
 		return fmt.Errorf("remote.exist_policy: invalid %q (skip|overwrite)", c.Remote.ExistPolicy)
@@ -595,7 +622,11 @@ func (e *EnvError) Error() string {
 // RemoteURL returns a password-free description of the target, suitable for
 // logs and e-mail.
 func (c *Config) RemoteURL() string {
+	scheme := c.Remote.Protocol
+	if c.Remote.OpportunisticTLS() {
+		scheme = "ftp+tls-if-available"
+	}
 	return fmt.Sprintf("%s://%s@%s:%s%s",
-		c.Remote.Protocol, c.Remote.User, c.Remote.Host,
+		scheme, c.Remote.User, c.Remote.Host,
 		strconv.Itoa(c.Remote.Port), c.Remote.BasePath)
 }

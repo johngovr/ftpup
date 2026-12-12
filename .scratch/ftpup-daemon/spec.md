@@ -68,6 +68,9 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
 | D13 | 口令仅通过环境变量提供，缺失则启动失败（fail fast） |
 | D14 | 并发上传默认 2，流式传输，不整文件入内存；常驻内存目标 <30MB |
 | D15 | 日志文件轮转 10MB × 5；不做 HTTP 端点；不做热加载 |
+| D16 | `protocol=ftp` 可选 `tls=explicit-if-available`：优先显式 TLS，仅当服务器以 5xx 拒绝 `AUTH TLS` 时回退明文；TLS 握手/证书/网络错误不回退。`ftps` 仍强制加密 |
+| D17 | FTPS 强制 TLS 1.2（Min=Max=TLS1.2）：crypto/tls 的 TLS 1.3 大上传在特定服务器/路径上会 426 中断；上传传输随 ctx 取消立即断连；二次 Ctrl+C 强制退出 |
+| D19 | 连接级错误（broken pipe/reset/EOF）使缓存连接失效并自动重连；原子上传临时名固定为 `<远端名>.ftpup-tmp`，上传前先尽力删除残留 temp；批次报告按 path 去重保留最新记录；长传输每 30s 输出 debug 进度日志 |
 | D16 | 时间使用本地时区 RFC3339，可用 timezone 覆盖 |
 | D17 | 单二进制；子命令 run / install / uninstall / version |
 | D18 | 核心逻辑只依赖 uploader.Target 接口（便于 fake 测试） |
@@ -191,7 +194,7 @@ key_passphrase_env        = "FTPUP_SFTP_KEY_PASSPHRASE"
 host_key_check            = "skip"    # skip (已决策)
 base_path                 = "/"       # 必填
 passive                   = true      # 仅 ftp/ftps
-tls                       = "explicit"# explicit|implicit 仅 ftps
+tls                       = "explicit"# explicit|implicit (ftps); explicit-if-available (ftp，尽力 TLS)
 insecure_skip_verify      = true      # 已决策
 exist_policy              = "skip"    # skip|overwrite
 preserve_relative_path    = false
@@ -311,6 +314,8 @@ CSV 列：`path,size,status,remote_path,started_at,finished_at,duration_ms,attem
 
 1. Windows 下“隐藏属性”文件不被识别（仅按命名规则忽略）。
 2. 按决策跳过 SSH host key 校验与 FTPS 证书校验，存在中间人风险；仅适用于受控网络。
+   尽力 TLS（`explicit-if-available`）还可能被伪造的 `AUTH TLS` 5xx 响应诱导降级为明文。
+3. FTPS 强制 TLS 1.2（Min=Max=TLS1.2）：crypto/tls 的 TLS 1.3 大数据上传在特定服务器/路径上会 426 中断，TLS 1.2 正常；代价是不使用 TLS 1.3。
 3. 完整性判定基于 size+mtime 稳定性，极少数场景（写入方长时间暂停后继续写）可能误判。
 4. 无 HTTP 状态端点与热加载，运维依赖日志与服务状态。
 5. 单远程目标（结构预留多目标，但当前仅一个生效）。

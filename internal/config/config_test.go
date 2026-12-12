@@ -128,6 +128,21 @@ func TestLoadUnknownField(t *testing.T) {
 	}
 }
 
+func TestOpportunisticTLSOption(t *testing.T) {
+	body := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	body = inject(body, `host = "example.com"`, "protocol = \"ftp\"\ntls = \"explicit-if-available\"")
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Remote.OpportunisticTLS() || !cfg.Remote.UsesTLS() || cfg.Remote.RequiresTLS() {
+		t.Fatalf("unexpected TLS flags: %+v", cfg.Remote)
+	}
+	if cfg.RemoteURL() != "ftp+tls-if-available://backup@example.com:21/" {
+		t.Fatalf("remote url = %s", cfg.RemoteURL())
+	}
+}
+
 func TestLoadValidationErrors(t *testing.T) {
 	cases := []struct {
 		name string
@@ -137,6 +152,7 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"missing watch", strings.ReplaceAll(minimal, `dir = "%WATCH%"`, ""), "watch.dir"},
 		{"bad protocol", inject(minimal, `host = "example.com"`, `protocol = "gopher"`), "remote.protocol"},
 		{"bad retries", inject(minimal, `host = "example.com"`, `retries = 5`), "retry_backoff"},
+		{"opportunistic tls on ftps", inject(minimal, `host = "example.com"`, "protocol = \"ftps\"\ntls = \"explicit-if-available\""), "explicit-if-available"},
 		{"bad log level", strings.ReplaceAll(minimal, "%WATCH%", "x") + "\n[general]\nlog_level = \"trace\"\n", "log_level"},
 		{"bad retention", strings.ReplaceAll(minimal, "%WATCH%", "x") + "\n[history]\nretention_days = -1\n", "history.retention_days"},
 	}
