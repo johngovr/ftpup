@@ -84,16 +84,18 @@ func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail 
 		lastDeleteTry: make(map[string]time.Time),
 	}
 	a.scan = scanner.New(scanner.Config{
-		Dir:             cfg.Watch.Dir,
-		Recursive:       cfg.Watch.Recursive,
-		Depth:           cfg.Watch.Depth,
-		IgnorePatterns:  cfg.Watch.IgnorePatterns,
-		Stability:       cfg.Watch.Stability(),
-		ScanInterval:    cfg.Watch.ScanInterval(),
-		IncludeExisting: cfg.Watch.IncludeExisting,
-		IgnoreZeroByte:  cfg.Watch.IgnoreZeroByte,
-		FailedDir:       cfg.Remote.FailedDir,
-		UseFSNotify:     true,
+		Dirs:              cfg.Watch.Roots(),
+		Recursive:         cfg.Watch.Recursive,
+		Depth:             cfg.Watch.Depth,
+		IgnorePatterns:    cfg.Watch.IgnorePatterns,
+		IncludeExtensions: cfg.Watch.IncludeExtensions,
+		Stability:         cfg.Watch.Stability(),
+		MinAge:            cfg.Watch.MinAge(),
+		ScanInterval:      cfg.Watch.ScanInterval(),
+		IncludeExisting:   cfg.Watch.IncludeExisting,
+		IgnoreZeroByte:    cfg.Watch.IgnoreZeroByte,
+		FailedDir:         cfg.Remote.FailedDir,
+		UseFSNotify:       true,
 	}, nil, log)
 	return a
 }
@@ -539,18 +541,31 @@ func (a *App) remotePath(local string) string {
 	if !a.cfg.Remote.PreserveRelativePath {
 		return path.Join(a.cfg.Remote.BasePath, filepath.Base(local))
 	}
-	rel, err := filepath.Rel(a.cfg.Watch.Dir, local)
-	if err != nil {
-		rel = filepath.Base(local)
+	return path.Join(a.cfg.Remote.BasePath, filepath.ToSlash(a.relativeToRoot(local)))
+}
+
+// relativeToRoot returns local's path relative to the watch root that contains
+// it. When no root contains local, it falls back to the base name so callers
+// never produce escaping paths such as "../x".
+func (a *App) relativeToRoot(local string) string {
+	for _, root := range a.cfg.Watch.Roots() {
+		rel, err := filepath.Rel(root, local)
+		if err != nil {
+			continue
+		}
+		if rel == "." {
+			return filepath.Base(local)
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return rel
 	}
-	return path.Join(a.cfg.Remote.BasePath, filepath.ToSlash(rel))
+	return filepath.Base(local)
 }
 
 func (a *App) moveToFailed(local string) (string, error) {
-	rel, err := filepath.Rel(a.cfg.Watch.Dir, local)
-	if err != nil {
-		rel = filepath.Base(local)
-	}
+	rel := a.relativeToRoot(local)
 	dest := filepath.Join(a.cfg.Remote.FailedDir, rel)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return "", err

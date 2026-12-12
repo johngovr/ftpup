@@ -29,16 +29,31 @@ type realClock struct{}
 func (realClock) Now() time.Time { return time.Now() }
 
 type Config struct {
-	Dir             string
-	Recursive       bool
-	Depth           int
-	IgnorePatterns  []string
-	Stability       time.Duration
-	ScanInterval    time.Duration
-	IncludeExisting bool
-	IgnoreZeroByte  bool
-	FailedDir       string
-	UseFSNotify     bool
+	// Dir is kept as a single-root shorthand; Dirs takes precedence when set.
+	Dir               string
+	Dirs              []string
+	Recursive         bool
+	Depth             int
+	IgnorePatterns    []string
+	IncludeExtensions []string
+	Stability         time.Duration
+	MinAge            time.Duration
+	ScanInterval      time.Duration
+	IncludeExisting   bool
+	IgnoreZeroByte    bool
+	FailedDir         string
+	UseFSNotify       bool
+}
+
+// roots returns the directories to scan.
+func (c Config) roots() []string {
+	if len(c.Dirs) > 0 {
+		return c.Dirs
+	}
+	if c.Dir != "" {
+		return []string{c.Dir}
+	}
+	return nil
 }
 
 type entry struct {
@@ -79,7 +94,9 @@ func (s *Scanner) Scan(now time.Time) []string {
 	defer s.mu.Unlock()
 
 	found := make(map[string]entry)
-	s.walk(s.cfg.Dir, 0, found)
+	for _, root := range s.cfg.roots() {
+		s.walk(root, 0, found)
+	}
 
 	for p := range s.files {
 		if _, ok := found[p]; !ok {
@@ -106,7 +123,8 @@ func (s *Scanner) Scan(now time.Time) []string {
 			e.emitted = false
 			continue
 		}
-		if !e.emitted && now.Sub(e.stableSince) >= s.cfg.Stability {
+		if !e.emitted && now.Sub(e.stableSince) >= s.cfg.Stability &&
+			now.Sub(fi.mtime) >= s.cfg.MinAge {
 			e.emitted = true
 			eligible = append(eligible, p)
 		}
@@ -162,8 +180,26 @@ func (s *Scanner) walk(dir string, depth int, out map[string]entry) {
 		if s.cfg.IgnoreZeroByte && info.Size() == 0 {
 			continue
 		}
+		if !s.extensionAllowed(name) {
+			continue
+		}
 		out[full] = entry{size: info.Size(), mtime: info.ModTime()}
 	}
+}
+
+// extensionAllowed reports whether name matches the include_extensions filter.
+// An empty filter allows every file.
+func (s *Scanner) extensionAllowed(name string) bool {
+	if len(s.cfg.IncludeExtensions) == 0 {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	for _, want := range s.cfg.IncludeExtensions {
+		if ext == strings.ToLower(want) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scanner) isExcludedDir(dir string) bool {
@@ -218,8 +254,10 @@ func (s *Scanner) Run(ctx context.Context, out chan<- string) error {
 			s.log.Warnf("fsnotify unavailable, falling back to polling: %v", err)
 		} else {
 			defer w.Close()
-			if err := s.addWatches(w, s.cfg.Dir); err != nil {
-				s.log.Warnf("fsnotify watch failed, falling back to polling: %v", err)
+			for _, root := range s.cfg.roots() {
+				if err := s.addWatches(w, root); err != nil {
+					s.log.Warnf("fsnotify watch %s failed, relying on polling: %v", root, err)
+				}
 			}
 			go s.watchLoop(ctx, w, events)
 		}

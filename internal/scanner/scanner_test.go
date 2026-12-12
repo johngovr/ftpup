@@ -171,3 +171,63 @@ func TestRearm(t *testing.T) {
 		t.Fatalf("expected re-armed file: %v", got)
 	}
 }
+
+func TestMultipleRoots(t *testing.T) {
+	d1 := testutil.TempDir(t)
+	d2 := testutil.TempDir(t)
+	base := time.Now()
+	f1 := filepath.Join(d1, "a.txt")
+	f2 := filepath.Join(d2, "b.txt")
+	write(t, f1, "one", base.Add(-time.Minute))
+	write(t, f2, "two", base.Add(-time.Minute))
+
+	s := newScanner(t, Config{
+		Dirs: []string{d1, d2}, Recursive: true,
+		Stability: time.Second, IncludeExisting: true,
+	})
+	got := s.Scan(base.Add(2 * time.Second))
+	if len(got) != 2 {
+		t.Fatalf("eligible = %v", got)
+	}
+	if !(got[0] == f1 || got[0] == f2) || !(got[1] == f1 || got[1] == f2) || got[0] == got[1] {
+		t.Fatalf("eligible = %v, want both %s and %s", got, f1, f2)
+	}
+}
+
+func TestIncludeExtensions(t *testing.T) {
+	dir := testutil.TempDir(t)
+	base := time.Now()
+	csv := filepath.Join(dir, "data.csv")
+	txt := filepath.Join(dir, "notes.txt")
+	xml := filepath.Join(dir, "report.XML")
+	for _, f := range []string{csv, txt, xml} {
+		write(t, f, "x", base.Add(-time.Minute))
+	}
+
+	s := newScanner(t, Config{
+		Dir: dir, Recursive: true, Stability: time.Second,
+		IncludeExisting: true, IncludeExtensions: []string{".csv", ".xml"},
+	})
+	got := s.Scan(base.Add(2 * time.Second))
+	if len(got) != 2 || got[0] != csv || got[1] != xml {
+		t.Fatalf("eligible = %v, want [%s %s]", got, csv, xml)
+	}
+}
+
+func TestMinAge(t *testing.T) {
+	dir := testutil.TempDir(t)
+	base := time.Now()
+	f := filepath.Join(dir, "a.txt")
+	write(t, f, "x", base)
+
+	s := newScanner(t, Config{
+		Dir: dir, Recursive: true, Stability: time.Second,
+		MinAge: 10 * time.Second, IncludeExisting: true,
+	})
+	if got := s.Scan(base.Add(5 * time.Second)); len(got) != 0 {
+		t.Fatalf("file younger than min age should not be eligible: %v", got)
+	}
+	if got := s.Scan(base.Add(10 * time.Second)); len(got) != 1 || got[0] != f {
+		t.Fatalf("expected eligible at min age: %v", got)
+	}
+}

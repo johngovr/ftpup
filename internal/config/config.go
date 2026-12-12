@@ -43,6 +43,10 @@ type Config struct {
 	// Dir is the directory containing the config file. Relative paths are
 	// resolved against it.
 	Dir string `toml:"-"`
+
+	// failedDirExplicit records whether remote.failed_dir was supplied, so the
+	// runtime root resolution can re-derive the default from the effective root.
+	failedDirExplicit bool
 }
 
 type General struct {
@@ -56,19 +60,38 @@ type General struct {
 }
 
 type Watch struct {
+	// Dir is the single-root shorthand. Dirs is the multi-root list and takes
+	// precedence at runtime; Dir is used as a fallback when no dirs entry is
+	// valid.
 	Dir                 string   `toml:"dir"`
+	Dirs                []string `toml:"dirs"`
 	Recursive           bool     `toml:"recursive"`
 	Depth               int      `toml:"depth"`
 	IgnorePatterns      []string `toml:"ignore_patterns"`
+	IncludeExtensions   []string `toml:"include_extensions"`
 	StabilitySeconds    int      `toml:"stability_seconds"`
+	MinAgeSeconds       int      `toml:"min_age_seconds"`
 	ScanIntervalSeconds int      `toml:"scan_interval_seconds"`
 	IncludeExisting     bool     `toml:"include_existing"`
 	IgnoreZeroByte      bool     `toml:"ignore_zero_byte"`
 }
 
 func (w Watch) Stability() time.Duration { return time.Duration(w.StabilitySeconds) * time.Second }
+func (w Watch) MinAge() time.Duration    { return time.Duration(w.MinAgeSeconds) * time.Second }
 func (w Watch) ScanInterval() time.Duration {
 	return time.Duration(w.ScanIntervalSeconds) * time.Second
+}
+
+// Roots returns the syntactic watch roots: Dirs when set, otherwise Dir. It does
+// not touch the filesystem; use Config.ResolveWatchRoots for validated roots.
+func (w Watch) Roots() []string {
+	if len(w.Dirs) > 0 {
+		return w.Dirs
+	}
+	if strings.TrimSpace(w.Dir) != "" {
+		return []string{w.Dir}
+	}
+	return nil
 }
 
 type Remote struct {
@@ -94,6 +117,7 @@ type Remote struct {
 	Retries               int      `toml:"retries"`
 	RetryBackoff          []string `toml:"retry_backoff"`
 	Concurrency           int      `toml:"concurrency"`
+	VerifyRetries         int      `toml:"verify_retries"`
 	FailedDir             string   `toml:"failed_dir"`
 
 	RetryBackoffDurations []time.Duration `toml:"-"`
@@ -166,6 +190,7 @@ func Defaults() *Config {
 			Depth:               0,
 			IgnorePatterns:      []string{".tmp", ".part", ".crdownload", "~$*", ".*"},
 			StabilitySeconds:    15,
+			MinAgeSeconds:       0,
 			ScanIntervalSeconds: 5,
 			IncludeExisting:     true,
 			IgnoreZeroByte:      true,
@@ -189,6 +214,7 @@ func Defaults() *Config {
 			Retries:               3,
 			RetryBackoff:          []string{"5s", "30s", "2m"},
 			Concurrency:           2,
+			VerifyRetries:         0,
 		},
 		Delete: Delete{
 			AfterUpload:   Duration(5 * time.Minute),
@@ -245,23 +271,70 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) normalize() error {
-	// Failed dir default: sibling of watch dir.
-	watchAbs := c.Watch.Dir
-	if watchAbs != "" && !filepath.IsAbs(watchAbs) {
-		// Watch dir is documented as a normal filesystem path; resolve against
-		// the process working directory, not the config dir.
-		if a, err := filepath.Abs(watchAbs); err == nil {
-			watchAbs = a
-		}
+	// Normalize watch.dir (single-root shorthand). Path existence is checked at
+	// startup / validate time so Load stays portable across machines.
+	if d := strings.TrimSpace(c.Watch.Dir); d != "" {
+		c.Watch.Dir = absWatchPath(d)
+	} else {
+		c.Watch.Dir = ""
 	}
-	c.Watch.Dir = watchAbs
 
-	if c.Remote.FailedDir == "" {
-		if c.Watch.Dir != "" {
+	// Normalize watch.dirs: drop empty entries, resolve absolute paths, dedupe.
+	// Invalid paths are kept for ResolveWatchRoots to report and skip.
+	dirs := make([]string, 0, len(c.Watch.Dirs))
+	seenRoot := make(map[string]bool, len(c.Watch.Dirs))
+	for _, d := range c.Watch.Dirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		d = absWatchPath(d)
+		key := d
+		if filepath.Separator == '\\' {
+			key = strings.ToLower(key)
+		}
+		if seenRoot[key] {
+			continue
+		}
+		seenRoot[key] = true
+		dirs = append(dirs, d)
+	}
+	c.Watch.Dirs = dirs
+
+	// Normalize include_extensions: lowercase with a leading dot. An empty
+	// list means "no type filter", so every regular file is eligible.
+	if len(c.Watch.IncludeExtensions) > 0 {
+		exts := make([]string, 0, len(c.Watch.IncludeExtensions))
+		seenExt := make(map[string]bool, len(c.Watch.IncludeExtensions))
+		for _, e := range c.Watch.IncludeExtensions {
+			e = strings.ToLower(strings.TrimSpace(e))
+			if e == "" {
+				continue
+			}
+			if !strings.HasPrefix(e, ".") {
+				e = "." + e
+			}
+			if seenExt[e] {
+				continue
+			}
+			seenExt[e] = true
+			exts = append(exts, e)
+		}
+		c.Watch.IncludeExtensions = exts
+	}
+
+	c.failedDirExplicit = strings.TrimSpace(c.Remote.FailedDir) != ""
+	if c.failedDirExplicit {
+		c.Remote.FailedDir = c.resolveRelative(c.Remote.FailedDir)
+	} else {
+		// Provisional default from the first syntactic candidate; ApplyWatchRoots
+		// re-derives it from the first valid root at startup.
+		switch {
+		case len(c.Watch.Dirs) > 0:
+			c.Remote.FailedDir = filepath.Join(filepath.Dir(c.Watch.Dirs[0]), "ftpup-failed")
+		case c.Watch.Dir != "":
 			c.Remote.FailedDir = filepath.Join(filepath.Dir(c.Watch.Dir), "ftpup-failed")
 		}
-	} else {
-		c.Remote.FailedDir = c.resolveRelative(c.Remote.FailedDir)
 	}
 
 	c.General.LogFile = c.resolveRelative(c.General.LogFile)
@@ -301,12 +374,32 @@ func (c *Config) resolveRelative(p string) string {
 	return filepath.Join(c.Dir, p)
 }
 
+// absWatchPath resolves a watch path against the process working directory, not
+// the config directory, matching the documented behavior.
+func absWatchPath(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
+}
+
 func (c *Config) validate() error {
-	if strings.TrimSpace(c.Watch.Dir) == "" {
-		return fmt.Errorf("watch.dir is required")
+	if len(c.Watch.Roots()) == 0 {
+		return fmt.Errorf("watch.dir or watch.dirs is required")
 	}
 	if c.Watch.StabilitySeconds <= 0 {
 		return fmt.Errorf("watch.stability_seconds must be > 0")
+	}
+	if c.Watch.MinAgeSeconds < 0 {
+		return fmt.Errorf("watch.min_age_seconds must be >= 0")
+	}
+	for _, e := range c.Watch.IncludeExtensions {
+		if !strings.HasPrefix(e, ".") || len(e) < 2 {
+			return fmt.Errorf("watch.include_extensions: invalid extension %q", e)
+		}
 	}
 	if c.Watch.ScanIntervalSeconds <= 0 {
 		return fmt.Errorf("watch.scan_interval_seconds must be > 0")
@@ -378,6 +471,9 @@ func (c *Config) validate() error {
 	}
 	if c.Remote.Retries < 0 {
 		return fmt.Errorf("remote.retries must be >= 0")
+	}
+	if c.Remote.VerifyRetries < 0 {
+		return fmt.Errorf("remote.verify_retries must be >= 0")
 	}
 	if c.Remote.Concurrency < 1 {
 		return fmt.Errorf("remote.concurrency must be >= 1")

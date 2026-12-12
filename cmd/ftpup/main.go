@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/johngovr/ftpup/internal/app"
 	"github.com/johngovr/ftpup/internal/config"
@@ -47,6 +46,8 @@ func realMain(args []string) int {
 		return cmdInstall(args[1:])
 	case "uninstall":
 		return cmdUninstall(args[1:])
+	case "validate", "check":
+		return cmdValidate(args[1:])
 	case "version":
 		fmt.Printf("ftpup %s (commit %s, built %s)\n", version, commit, buildTime)
 		return exitOK
@@ -67,19 +68,28 @@ Usage:
   ftpup run       [-config path]    run the daemon
   ftpup install   [-config path] [-account user]   install Windows service
   ftpup uninstall                   remove Windows service
+  ftpup validate  [-config path] [-env]   validate config and watch directories
   ftpup version                     print version
+
+When -config is omitted, ftpup looks for ftpup.toml in the current directory,
+then next to the executable.
 
 `)
 }
 
 func cmdRun(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	cfgPath := fs.String("config", "ftpup.toml", "path to config file")
+	cfgFlag := fs.String("config", "", "path to config file (default: auto-discover ftpup.toml)")
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfgPath, source, err := config.ResolveConfigPath(*cfgFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		return exitConfig
+	}
+	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		return exitConfig
@@ -101,8 +111,23 @@ func cmdRun(args []string) int {
 	}
 	defer log.Close()
 	log.Redact(secrets.FTPPassword, secrets.SFTPPassword, secrets.SFTPKeyPassphrase, secrets.SMTPPassword)
-	log.Infof("ftpup %s starting (config %s)", version, *cfgPath)
-	log.Infof("watching %s -> %s", cfg.Watch.Dir, cfg.RemoteURL())
+	log.Infof("ftpup %s starting (config %s, %s)", version, cfgPath, source)
+
+	roots, ignored, err := cfg.ResolveWatchRoots()
+	if err != nil {
+		log.Errorf("config error: %v", err)
+		for _, it := range ignored {
+			log.Errorf("  ignored watch root %q: %s", it.Value, it.Reason)
+		}
+		return exitConfig
+	}
+	for _, it := range ignored {
+		log.Warnf("ignoring watch root %q: %s", it.Value, it.Reason)
+	}
+	cfg.ApplyWatchRoots(roots)
+	for _, root := range roots {
+		log.Infof("watching %s -> %s", root, cfg.RemoteURL())
+	}
 
 	store, err := state.Load(cfg.General.StateDB, cfg.General.Location)
 	if err != nil {
@@ -133,18 +158,70 @@ func cmdRun(args []string) int {
 	return exitOK
 }
 
-func cmdInstall(args []string) int {
-	fs := flag.NewFlagSet("install", flag.ContinueOnError)
-	cfgPath := fs.String("config", "ftpup.toml", "path to config file")
-	account := fs.String("account", "", "Windows account to run the service as")
+func cmdValidate(args []string) int {
+	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
+	cfgFlag := fs.String("config", "", "path to config file (default: auto-discover ftpup.toml)")
+	checkEnv := fs.Bool("env", false, "also verify required environment variables")
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
 	}
-	abs, err := filepath.Abs(*cfgPath)
+
+	cfgPath, source, err := config.ResolveConfigPath(*cfgFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		return exitConfig
 	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		return exitConfig
+	}
+
+	roots, ignored, err := cfg.ResolveWatchRoots()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		for _, it := range ignored {
+			fmt.Fprintf(os.Stderr, "  ignored watch root %q: %s\n", it.Value, it.Reason)
+		}
+		return exitConfig
+	}
+
+	fmt.Printf("config: %s (via %s)\n", cfgPath, source)
+	fmt.Printf("watch roots:\n")
+	for _, root := range roots {
+		fmt.Printf("  - %s\n", root)
+	}
+	for _, it := range ignored {
+		fmt.Printf("  ignored: %q (%s)\n", it.Value, it.Reason)
+	}
+	fmt.Printf("remote: %s\n", cfg.RemoteURL())
+	fmt.Printf("report delivery: %s\n", cfg.Report.Delivery)
+
+	if *checkEnv {
+		if _, err := cfg.ResolveSecrets(); err != nil {
+			fmt.Fprintf(os.Stderr, "environment error: %v\n", err)
+			return exitEnv
+		}
+		fmt.Println("environment: ok")
+	}
+	fmt.Println("config: OK")
+	return exitOK
+}
+
+func cmdInstall(args []string) int {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	cfgFlag := fs.String("config", "", "path to config file (default: auto-discover ftpup.toml)")
+	account := fs.String("account", "", "Windows account to run the service as")
+	if err := fs.Parse(args); err != nil {
+		return exitConfig
+	}
+	abs, _, err := config.ResolveConfigPath(*cfgFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		return exitConfig
+	}
+	// Install only validates the config syntax; watch directories are checked
+	// at service startup so the service can be installed before data mounts.
 	if _, err := config.Load(abs); err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		return exitConfig

@@ -174,3 +174,107 @@ func TestResolveSecrets(t *testing.T) {
 		t.Fatalf("remote url = %s", cfg.RemoteURL())
 	}
 }
+
+func TestWatchMultipleDirs(t *testing.T) {
+	d1 := testutil.TempDir(t)
+	d2 := testutil.TempDir(t)
+	body := `
+[watch]
+dirs = ["` + filepath.ToSlash(d1) + `", "` + filepath.ToSlash(d2) + `"]
+
+[remote]
+host = "example.com"
+user = "backup"
+`
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	roots := cfg.Watch.Roots()
+	if len(roots) != 2 {
+		t.Fatalf("roots = %v", roots)
+	}
+	if roots[0] != filepath.Clean(d1) || roots[1] != filepath.Clean(d2) {
+		t.Fatalf("roots = %v, want [%s %s]", roots, d1, d2)
+	}
+	// The single-root shorthand still resolves to a one-element list.
+	if got := cfg.Watch.Dirs; len(got) != 2 {
+		t.Fatalf("normalized dirs = %v", got)
+	}
+}
+
+func TestWatchDirAndDirsCoexist(t *testing.T) {
+	d1 := testutil.TempDir(t)
+	d2 := testutil.TempDir(t)
+	body := `
+[watch]
+dir = "` + filepath.ToSlash(d2) + `"
+dirs = ["` + filepath.ToSlash(d1) + `"]
+
+[remote]
+host = "example.com"
+user = "backup"
+`
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// dirs and dir are both preserved for runtime resolution instead of being
+	// rejected as mutually exclusive.
+	if len(cfg.Watch.Dirs) != 1 || cfg.Watch.Dirs[0] != filepath.Clean(d1) {
+		t.Fatalf("dirs = %v", cfg.Watch.Dirs)
+	}
+	if cfg.Watch.Dir != filepath.Clean(d2) {
+		t.Fatalf("dir = %s", cfg.Watch.Dir)
+	}
+}
+
+func TestWatchIncludeExtensionsNormalized(t *testing.T) {
+	body := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	body = strings.Replace(body, `dir =`, `include_extensions = ["CSV", ".XML", "csv"]
+dir =`, 1)
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	got := cfg.Watch.IncludeExtensions
+	want := []string{".csv", ".xml"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("include_extensions = %v, want %v", got, want)
+	}
+}
+
+func TestWatchAndRemoteValidationErrors(t *testing.T) {
+	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"negative min age", strings.Replace(base, "dir =", "min_age_seconds = -1\ndir =", 1), "min_age_seconds"},
+		{"bad extension", strings.Replace(base, "dir =", `include_extensions = ["."]`+"\ndir =", 1), "include_extensions"},
+		{"negative verify retries", inject(base, `host = "example.com"`, "verify_retries = -1"), "verify_retries"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	example := filepath.Join(testutil.ProjectRoot(t), "ftpup.toml.example")
+	cfg, err := Load(example)
+	if err != nil {
+		t.Fatalf("example config: %v", err)
+	}
+	if len(cfg.Watch.Roots()) != 1 {
+		t.Fatalf("example roots = %v", cfg.Watch.Roots())
+	}
+	if cfg.Remote.Port != 21 {
+		t.Fatalf("example remote port = %d", cfg.Remote.Port)
+	}
+}

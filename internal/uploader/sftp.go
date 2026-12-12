@@ -208,17 +208,7 @@ func (t *sftpTarget) store(ctx context.Context, c *sftp.Client, localPath, remot
 }
 
 func (t *sftpTarget) verify(ctx context.Context, remotePath string, expected int64) error {
-	if expected < 0 {
-		return nil
-	}
-	f, err := t.Stat(ctx, remotePath)
-	if err != nil {
-		return fmt.Errorf("verify upload: %w", err)
-	}
-	if f.Size != expected {
-		return fmt.Errorf("verify upload: remote size %d != local size %d", f.Size, expected)
-	}
-	return nil
+	return verifyRemote(ctx, t.Stat, remotePath, expected, t.cfg.VerifyRetries)
 }
 
 func (t *sftpTarget) Rename(ctx context.Context, from, to string) error {

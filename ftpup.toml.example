@@ -11,11 +11,14 @@ log_max_backups = 5
 state_db        = "ftpup.state.db"    # SQLite state/history database
 
 [watch]
-dir                   = "D:/data/inbox"  # required
+dir                   = "D:/data/inbox"  # fallback root; used when no dirs entry is valid
+# dirs                = ["D:/data/inbox", "E:/backup/inbox"]  # preferred roots; invalid entries are skipped
 recursive             = true
 depth                 = 0                # 0 = unlimited
 ignore_patterns       = [".tmp", ".part", ".crdownload", "~$*", ".*"]
+include_extensions    = []               # e.g. [".csv", ".xml"]; empty = every regular file
 stability_seconds     = 15
+min_age_seconds       = 0                # minimum file age before upload; 0 = stability window only
 scan_interval_seconds = 5
 include_existing      = true
 ignore_zero_byte      = true
@@ -43,6 +46,7 @@ stall_timeout_seconds   = 60
 retries                 = 3
 retry_backoff           = ["5s", "30s", "2m"]
 concurrency             = 2
+verify_retries          = 0              # extra stat retries after upload when the size mismatches
 failed_dir              = ""             # empty = <watch dir>/../ftpup-failed
 
 [delete]

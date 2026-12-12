@@ -5,6 +5,13 @@ ftpup 领域术语（与 spec 第 3 节同步）。
 | 术语 | 含义 |
 |---|---|
 | watch dir | 被监控的本地根目录（`watch.dir`）。 |
+| watch roots / watch dirs | 运行时生效的监控根目录；`watch.dirs` 优先，无效项跳过，全部无效时回退 `watch.dir`。 |
+| effective watch roots | `ResolveWatchRoots` 在启动/validate 时检查文件系统后得到的有效根目录集合。 |
+| invalid root | 路径不存在或不是目录的 watch 根；被跳过并记录 warning，不阻塞其余有效根（空项与重复项在加载归一化时已丢弃）。 |
+| config resolution | 未指定 `-config` 时按 cwd → 可执行文件目录查找 `ftpup.toml` 的过程。 |
+| include_extensions | 扩展名白名单；非空时只有扩展名匹配的普通文件才进入上传队列，空表示不过滤。 |
+| min_age | 文件 mtime 必须早于当前时间至少 `min_age_seconds` 才可上传，作为稳定性窗口之外的下限。 |
+| verify_retries | 上传后远程 size 校验失败时的额外重试次数，用于容忍远程元数据延迟。 |
 | eligibility / 完整写入 | 文件的 size 与 mtime 连续 `stability_seconds` 未发生变化。 |
 | eligible file | 已满足完整性判定、等待上传的文件。 |
 | target | 远程上传目标：协议 + 主机 + 账号 + 基路径（`[remote]`）。 |

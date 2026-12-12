@@ -371,3 +371,68 @@ func TestHandleResultOnlyDeletesVerifiedUploads(t *testing.T) {
 		}
 	}
 }
+
+func TestRemotePathMultiRoot(t *testing.T) {
+	dir := testutil.TempDir(t)
+	r1 := filepath.Join(dir, "inbox1")
+	r2 := filepath.Join(dir, "inbox2")
+	cfg := testConfig(t, r1, filepath.Join(dir, "failed"))
+	cfg.Watch.Dirs = []string{r1, r2}
+	cfg.Remote.PreserveRelativePath = true
+	a, _, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+
+	if got := a.remotePath(filepath.Join(r1, "a.txt")); got != "/upload/a.txt" {
+		t.Fatalf("root1 path = %s", got)
+	}
+	if got := a.remotePath(filepath.Join(r2, "sub", "b.txt")); got != "/upload/sub/b.txt" {
+		t.Fatalf("root2 path = %s", got)
+	}
+	// A file outside every root falls back to its base name.
+	if got := a.remotePath(filepath.Join(dir, "other", "c.txt")); got != "/upload/c.txt" {
+		t.Fatalf("outside path = %s", got)
+	}
+}
+
+func TestRunMultipleWatchDirs(t *testing.T) {
+	dir := testutil.TempDir(t)
+	r1 := filepath.Join(dir, "inbox1")
+	r2 := filepath.Join(dir, "inbox2")
+	cfg := testConfig(t, r1, filepath.Join(dir, "failed"))
+	cfg.Watch.Dirs = []string{r1, r2}
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Delete.AfterUpload = config.Duration(time.Hour)
+	cfg.Report.BatchSize = 2
+	cfg.General.LogFile = filepath.Join(dir, "ftpup.log")
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+
+	writeFile(t, filepath.Join(r1, "a.txt"), "one")
+	writeFile(t, filepath.Join(r2, "b.txt"), "two")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && fs.UploadCount() < 2 {
+		time.Sleep(100 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	if fs.UploadCount() != 2 {
+		t.Fatalf("uploads = %d, want 2", fs.UploadCount())
+	}
+	for _, remote := range []string{"/upload/a.txt", "/upload/b.txt"} {
+		if _, ok := fs.Get(remote); !ok {
+			t.Errorf("missing remote file %s", remote)
+		}
+	}
+}

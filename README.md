@@ -6,7 +6,8 @@
 （`report.delivery = "email"`，正文 + CSV 附件）。常驻运行，支持 Windows 服务与
 systemd。
 
-对应文档：`.scratch/ftpup-daemon/spec.md`、`.scratch/ftpup-daemon/plan.md`。
+对应文档：`.scratch/ftpup-daemon/spec.md`、`.scratch/ftpup-daemon/plan.md`、
+`.scratch/ftpup-features/spec.md`（多目录 / 类型过滤 / 校验重试）。
 
 ## 快速开始
 
@@ -16,11 +17,16 @@ Copy-Item ftpup.toml.example ftpup.toml
 # 编辑 ftpup.toml 中的 watch.dir / remote（默认 report.delivery = "log"，无需 SMTP）
 $env:FTPUP_FTP_PASSWORD = "..."
 
-# 2. 构建并前台运行
+# 2. 构建
 go build -o bin/ftpup.exe ./cmd/ftpup
-.\bin\ftpup.exe run -config .\ftpup.toml
 
-# 3. 版本
+# 3. 校验配置与监听目录（-env 可同时校验口令环境变量）
+.\bin\ftpup.exe validate
+
+# 4. 前台运行
+.\bin\ftpup.exe run
+
+# 5. 版本
 .\bin\ftpup.exe version
 ```
 
@@ -28,7 +34,8 @@ Linux：
 
 ```bash
 CGO_ENABLED=0 go build -o bin/ftpup ./cmd/ftpup
-FTPUP_FTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.toml
+FTPUP_FTP_PASSWORD=... ./bin/ftpup validate -env
+FTPUP_FTP_PASSWORD=... ./bin/ftpup run
 ```
 
 ## 子命令
@@ -38,9 +45,19 @@ FTPUP_FTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.toml
 | `ftpup run [-config path]` | 前台运行；Windows 服务也用它启动 |
 | `ftpup install [-config path] [-account user]` | 注册 Windows 服务（自动启动，失败后 5s 重启 ×3，60s 重置计数） |
 | `ftpup uninstall` | 停止并删除 Windows 服务 |
+| `ftpup validate [-config path] [-env]` | 校验配置与监听目录；`-env` 额外校验口令环境变量 |
 | `ftpup version` | 打印 version / commit / buildtime |
 
 退出码：`0` 正常，`1` 运行失败，`2` 配置错误，`3` 必需环境变量缺失，`4` 初始化失败。
+
+### 配置文件查找
+
+未指定 `-config` 时，按以下顺序查找 `ftpup.toml`，第一个存在者生效：
+
+1. 当前工作目录 `./ftpup.toml`
+2. 可执行文件所在目录 `<exe-dir>/ftpup.toml`
+
+`validate`、`run`、`install` 使用同一套查找逻辑。显式 `-config` 指向不存在的文件会直接报错（退出码 2），不会回退到默认路径。
 
 ## 配置
 
@@ -48,22 +65,26 @@ FTPUP_FTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.toml
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `watch.dir` | 必填 | 监控根目录 |
-| `watch.recursive` / `depth` | `true` / `0` | 递归；`depth=0` 不限深度 |
+| `watch.dir` | – | 单根监控目录；`watch.dirs` 无有效项时回退到它 |
+| `watch.dirs` | 空 | 多根监控目录，优先于 `watch.dir`；无效项会被跳过 |
+| `watch.recursive` / `depth` | `true` / `0` | 递归；`depth=0` 不限深度（对所有根生效） |
 | `watch.ignore_patterns` | `[".tmp", ".part", ".crdownload", "~$*", ".*"]` | glob；以 `.` 开头且无通配符的按后缀匹配 |
+| `watch.include_extensions` | `[]` | 只上传匹配的扩展名（如 `[".csv", ".xml"]`）；空 = 不过滤 |
 | `watch.stability_seconds` | `15` | size+mtime 连续不变时长，满足即视为完整 |
+| `watch.min_age_seconds` | `0` | 文件 mtime 至少经过该时长才可上传；`0` = 仅用稳定性窗口 |
 | `watch.scan_interval_seconds` | `5` | 轮询间隔（fsnotify 仅加速） |
 | `watch.include_existing` | `true` | 启动前存量文件是否参与上传 |
 | `watch.ignore_zero_byte` | `true` | 忽略 0 字节文件 |
 | `remote.protocol` | `ftp` | `ftp` / `ftps` / `sftp` |
-| `remote.port` | `0` | `0` = 21 / 21 / 990 / 22 |
+| `remote.port` | `0` | `0` = 21 / 21 / 990 / 22；非默认端口直接填写 |
 | `remote.auth` | `password` | SFTP 可用 `password` 或 `key` |
 | `remote.base_path` | 必填 | 远程基路径 |
 | `remote.exist_policy` | `skip` | 远程同名不同内容时 `skip` / `overwrite` |
-| `remote.preserve_relative_path` | `false` | 保留本地相对子路径 |
+| `remote.preserve_relative_path` | `false` | 保留本地相对子路径（相对命中的 watch 根） |
 | `remote.atomic_upload` | `true` | 临时名上传后 rename；失败退化为直接覆盖 |
 | `remote.retries` / `retry_backoff` | `3` / `["5s","30s","2m"]` | 失败重试 |
 | `remote.concurrency` | `2` | 并发上传数，每个 worker 独立连接 |
+| `remote.verify_retries` | `0` | 上传后 size 校验失败时额外重试次数（容忍元数据延迟） |
 | `remote.failed_dir` | 空 | 空 = `<watch>/../ftpup-failed` |
 | `delete.after_upload` | `5m` | 上传成功后延时删除 |
 | `report.batch_size` / `idle_flush` | `50` / `30m` | 批次阈值与空闲兜底 |
@@ -72,8 +93,17 @@ FTPUP_FTP_PASSWORD=... ./bin/ftpup run -config ./ftpup.toml
 | `history.retention_days` | `0` | 已上报历史的保留天数；`0` = 永久，未上报记录永不清理 |
 | `smtp.*` | – | 邮件服务器与收件人（仅 `report.delivery = "email"` 时必填） |
 
-相对路径（`log_file`、`state_db`、`failed_dir`、`key_path`）相对**配置文件所在目录**解析。
-未知字段、非法值会直接报错退出（退出码 2）。
+相对路径（`log_file`、`state_db`、`failed_dir`、`key_path`）相对**配置文件所在目录**解析；
+`watch.dir` / `watch.dirs` 相对**进程工作目录**解析。未知字段、非法值会直接报错退出（退出码 2）。
+
+监听根目录在**启动时**（以及 `ftpup validate` 时）做文件系统校验，`config.Load` 本身只做
+语法检查：
+
+- `watch.dirs` 优先；空项与重复项在加载归一化时丢弃，不存在或非目录的条目会告警并跳过。
+- 若 `watch.dirs` 还有有效项，就使用这些项，`watch.dir` 被忽略。
+- 若 `watch.dirs` 为空或全部无效，则回退到 `watch.dir`。
+- 两者都没有有效项时退出码 2。
+- `install` 只校验语法，不要求目录已存在，便于先装服务、后挂载数据目录。
 
 ### 环境变量
 
@@ -122,12 +152,16 @@ sudo systemctl status ftpup
 
 ## 运行机制
 
-1. **扫描**：每 `scan_interval_seconds` 轮询一次（fsnotify 事件仅触发提前扫描）。文件
-   size 与 mtime 连续 `stability_seconds` 不变才进入上传队列。存量文件以 mtime 作为
-   稳定起点，因此老的存量文件可立即上传。
-2. **上传**：`base_path` +（可选相对子路径）+ 文件名。上传前 `Stat` 远程：size 相同且
-   mtime 差 ≤ 容差 → `skipped_same`；否则按 `exist_policy` 记 `skipped_exists` 或覆盖。
-   `atomic_upload` 先传临时名再 rename，rename 不支持时退化为直接覆盖并再次校验 size。
+1. **扫描**：启动时先解析生效根目录（`watch.dirs` 优先，无效回退 `watch.dir`）。之后每
+   `scan_interval_seconds` 轮询一次（fsnotify 事件仅触发提前扫描），遍历这些根目录。文件
+   size 与 mtime 连续 `stability_seconds` 不变、且 mtime 已满 `min_age_seconds` 才进入上传
+   队列。存量文件以 mtime 作为稳定起点，因此老的存量文件可立即上传。`include_extensions`
+   非空时只接收扩展名匹配的文件。
+2. **上传**：`base_path` +（可选相对子路径）+ 文件名，相对路径按命中的 watch 根计算。
+   上传前 `Stat` 远程：size 相同且 mtime 差 ≤ 容差 → `skipped_same`；否则按
+   `exist_policy` 记 `skipped_exists` 或覆盖。`atomic_upload` 先传临时名再 rename，
+   rename 不支持时退化为直接覆盖并再次校验 size；`verify_retries > 0` 时 size 校验
+   失败会按 0.5s 线性退避重试若干次。
 3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，保留相对路径，
    同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
 4. **删除**：上传成功类结果（ok/skipped/overwritten）写入 `pending_delete`，到
@@ -160,7 +194,12 @@ sudo systemctl status ftpup
 - Windows 下仅按命名规则忽略隐藏文件（不读取隐藏属性）。
 - 按决策跳过 SFTP host key 与 FTPS 证书校验，仅适用于受控网络。
 - FTP 使用被动模式；`passive=false` 暂未实现（该字段保留）。
-- 完整性判定基于 size+mtime，写入方长时间暂停后继续写可能被误判。
+- 完整性判定基于 size+mtime，写入方长时间暂停后继续写可能被误判；可调大
+  `stability_seconds` 或设置 `min_age_seconds` 降低风险。
+- `include_extensions` 仅按文件扩展名过滤，不解析 MIME/内容类型；无扩展名文件需用
+  `ignore_patterns` 或将其显式排除。
+- 校验仅比较远程 size，不做内容哈希（FTP 无标准化校验命令）；`verify_retries` 只缓解
+  元数据延迟，不保证内容一致。
 - 无 HTTP 状态端点、无配置热加载、当前仅一个生效远程目标。
 - 无历史查询子命令；上传历史需用 SQLite 工具查看。
 

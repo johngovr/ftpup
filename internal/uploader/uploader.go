@@ -137,3 +137,39 @@ func classify(err error, w *watchdog) error {
 	}
 	return err
 }
+
+// verifyBackoffUnit is the per-attempt backoff for remote verification. It is
+// a variable so tests can shorten it.
+var verifyBackoffUnit = 500 * time.Millisecond
+
+// verifyRemote confirms the remote file size matches expected. It retries up
+// to retries times with a short linear backoff to tolerate transient metadata
+// lag or eventual consistency on the server side.
+func verifyRemote(ctx context.Context, stat func(context.Context, string) (RemoteFile, error),
+	remotePath string, expected int64, retries int) error {
+	if expected < 0 {
+		return nil
+	}
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * verifyBackoffUnit
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("verify upload: %w", ctx.Err())
+			case <-time.After(delay):
+			}
+		}
+		f, err := stat(ctx, remotePath)
+		if err != nil {
+			lastErr = fmt.Errorf("verify upload: %w", err)
+			continue
+		}
+		if f.Size != expected {
+			lastErr = fmt.Errorf("verify upload: remote size %d != local size %d", f.Size, expected)
+			continue
+		}
+		return nil
+	}
+	return lastErr
+}
