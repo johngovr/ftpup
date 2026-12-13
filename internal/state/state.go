@@ -209,6 +209,19 @@ func (s *Store) IncrementDeleteAttempts(path string) error {
 	return nil
 }
 
+// ClearPendingDeletes removes every scheduled local deletion. Used when delayed
+// deletion is disabled so rows left over from an earlier run cannot fire later.
+func (s *Store) ClearPendingDeletes() error {
+	db, err := s.conn()
+	if err != nil {
+		return err
+	}
+	if _, err := db.Exec(`DELETE FROM pending_delete`); err != nil {
+		return fmt.Errorf("clear pending deletes: %w", err)
+	}
+	return nil
+}
+
 // RecordResult writes an upload history row and, when deleteAt is non-nil,
 // schedules the local file for delayed deletion in the same transaction.
 func (s *Store) RecordResult(item ReportItem, deleteAt *time.Time) error {

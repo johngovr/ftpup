@@ -24,6 +24,8 @@ ftpup 领域术语（与 spec 第 3 节同步）。
 | skipped_exists | 远程已有同名文件且策略为 skip，未传输。 |
 | overwritten | 远程已有同名文件且策略为 overwrite，已覆盖上传。 |
 | pending_delete | 已上传成功、等待 `after_upload` 后删除的本地文件记录。 |
+| delete enabled / 删除开关 | `delete.enabled`（默认 true）：关闭后上传成功不删除本地文件，
+  启动时清空存量 `pending_delete`，watch dir 只增不减。 |
 | pending_report | 已产生结果、`reported_at` 为空、等待组成下一批报告上报的上传历史记录。 |
 | stall timeout | 单次尝试连续 `stall_timeout_seconds` 无进度即判定停滞并断连。 |
 | opportunistic TLS / explicit-if-available | `protocol=ftp` 时的尽力加密模式：优先显式 `AUTH TLS`，仅当服务器以 5xx 拒绝时回退明文；`ftps` 不属于此模式，仍强制加密。 |

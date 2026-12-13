@@ -272,6 +272,82 @@ func TestRetriesExhaustedMovesToFailedDir(t *testing.T) {
 	}
 }
 
+func TestHandleResultNoDeleteWhenDisabled(t *testing.T) {
+	dir := testutil.TempDir(t)
+	cfg := testConfig(t, filepath.Join(dir, "inbox"), filepath.Join(dir, "failed"))
+	cfg.Delete.Enabled = false
+	a, store, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+
+	for _, status := range []state.Status{state.StatusOK, state.StatusSkippedSame, state.StatusOverwritten} {
+		a.handleResult(result{item: state.ReportItem{Path: string(status) + ".txt", Status: status}})
+	}
+
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 0 {
+		t.Fatalf("pending delete = %d, want 0 when delete.enabled = false", len(deletes))
+	}
+}
+
+func TestProcessKeepsLocalFileWhenDeleteDisabled(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Delete.Enabled = false
+	fs := uploader.NewFakeFS()
+	a, store, _ := newTestApp(t, cfg, fs)
+	clock := &fakeClock{t: time.Now()}
+	a.SetClock(clock)
+
+	local := filepath.Join(watch, "a.txt")
+	writeFile(t, local, "hello")
+	target, _ := fs.Factory()()
+
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusOK {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	a.handleResult(r)
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 0 {
+		t.Fatalf("pending delete = %d, want 0", len(deletes))
+	}
+
+	// Even past after_upload, the local file must survive.
+	clock.Advance(cfg.Delete.AfterUpload.D() + time.Minute)
+	a.processDeletes(clock.Now())
+	if _, err := os.Stat(local); err != nil {
+		t.Fatalf("local file deleted although delete.enabled = false: %v", err)
+	}
+}
+
+func TestRecoverClearsStalePendingDeletesWhenDisabled(t *testing.T) {
+	dir := testutil.TempDir(t)
+	cfg := testConfig(t, filepath.Join(dir, "inbox"), filepath.Join(dir, "failed"))
+	a, store, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+
+	// Simulate rows left over from a run with deletion enabled.
+	if err := store.AddPendingDelete(filepath.Join(dir, "old.txt"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Delete.Enabled = false
+	a.cfg = cfg
+	a.recover()
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 0 {
+		t.Fatalf("stale pending deletes = %d, want 0 after recover with delete disabled", len(deletes))
+	}
+}
+
 func TestRemotePathPreservesRelative(t *testing.T) {
 	dir := testutil.TempDir(t)
 	watch := filepath.Join(dir, "inbox")

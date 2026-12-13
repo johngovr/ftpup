@@ -158,6 +158,9 @@ func (r Remote) UsesTLS() bool {
 }
 
 type Delete struct {
+	// Enabled controls whether successfully uploaded local files are deleted
+	// after the after_upload delay. false keeps every local file in place.
+	Enabled       bool     `toml:"enabled"`
 	AfterUpload   Duration `toml:"after_upload"`
 	RetryInterval Duration `toml:"retry_interval"`
 }
@@ -241,6 +244,7 @@ func Defaults() *Config {
 			VerifyRetries:         0,
 		},
 		Delete: Delete{
+			Enabled:       true,
 			AfterUpload:   Duration(5 * time.Minute),
 			RetryInterval: Duration(time.Minute),
 		},

@@ -528,11 +528,13 @@ func (a *App) handleResult(r result) {
 		return
 	}
 	var deleteAt *time.Time
-	switch r.item.Status {
-	case state.StatusOK, state.StatusOverwritten, state.StatusSkippedSame:
-		// Only delete when the remote copy is known to be our content.
-		t := a.clock.Now()
-		deleteAt = &t
+	if a.cfg.Delete.Enabled {
+		switch r.item.Status {
+		case state.StatusOK, state.StatusOverwritten, state.StatusSkippedSame:
+			// Only delete when the remote copy is known to be our content.
+			t := a.clock.Now()
+			deleteAt = &t
+		}
 	}
 	if err := a.store.RecordResult(r.item, deleteAt); err != nil {
 		a.log.Errorf("record result for %s: %v", r.item.Path, err)
@@ -617,6 +619,9 @@ func copyFile(src, dst string) error {
 }
 
 func (a *App) processDeletes(now time.Time) {
+	if !a.cfg.Delete.Enabled {
+		return
+	}
 	pending, err := a.store.PendingDeletes()
 	if err != nil {
 		a.log.Errorf("load pending deletes: %v", err)
@@ -659,6 +664,14 @@ func (a *App) processDeletes(now time.Time) {
 }
 
 func (a *App) recover() {
+	if !a.cfg.Delete.Enabled {
+		// Drop rows scheduled by an earlier run with deletion enabled so
+		// they cannot fire once the switch is turned back on.
+		if err := a.store.ClearPendingDeletes(); err != nil {
+			a.log.Errorf("clear pending deletes: %v", err)
+		}
+		return
+	}
 	pending, err := a.store.PendingDeletes()
 	if err != nil {
 		a.log.Errorf("load pending deletes: %v", err)

@@ -120,10 +120,12 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
 
 ### FR-5 延时删除
 
-1. 上传成功后写入状态 `pending_delete[path] = uploaded_at`。
+1. `delete.enabled = true`（默认）时，上传成功后写入状态 `pending_delete[path] = uploaded_at`。
 2. 后台定时（≤30s）检查 `now >= uploaded_at + delete.after_upload` 的条目并删除本地文件。
 3. 删除失败：按 `delete.retry_interval` 重试；失败信息以警告形式并入下一封邮件；
    最终成功则移除状态条目，不额外发信。
+4. `delete.enabled = false` 时永不删除本地文件；启动时清空存量 `pending_delete`，
+   防止旧调度在开关重新打开后立即触发。
 
 ### FR-6 批次与邮件
 
@@ -208,6 +210,7 @@ concurrency               = 2
 failed_dir                = ""        # 空=<watch>/../ftpup-failed
 
 [delete]
+enabled         = true   # false = 上传成功后保留本地文件
 after_upload    = "5m"
 retry_interval  = "1m"
 

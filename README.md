@@ -88,7 +88,8 @@ FTPUP_FTP_PASSWORD=... ./bin/ftpup run
 | `remote.concurrency` | `2` | 并发上传数，每个 worker 独立连接 |
 | `remote.verify_retries` | `0` | 上传后 size 校验失败时额外重试次数（容忍元数据延迟） |
 | `remote.failed_dir` | 空 | 空 = `<watch>/../ftpup-failed` |
-| `delete.after_upload` | `5m` | 上传成功后延时删除 |
+| `delete.enabled` | `true` | 上传成功后是否删除本地文件；`false` 保留全部本地文件 |
+| `delete.after_upload` | `5m` | 上传成功后延时删除（`delete.enabled = true` 时生效） |
 | `report.batch_size` / `idle_flush` | `50` / `30m` | 批次阈值与空闲兜底 |
 | `report.delivery` | `log` | 批次汇总的输出去向：`log` 写日志；`email` 走 SMTP |
 | `report.csv_attachment` | `true` | 邮件附件 CSV（仅 `delivery = "email"` 生效） |
@@ -170,8 +171,10 @@ sudo systemctl status ftpup
    上传前先尽力删除同名残留，避免中断运行留下孤儿临时文件。
 3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，保留相对路径，
    同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
-4. **删除**：上传成功类结果（ok/skipped/overwritten）写入 `pending_delete`，到
-   `after_upload` 后删除本地文件；失败按 `retry_interval` 重试并将警告并入下一批报告。
+4. **删除**：`delete.enabled = true`（默认）时，上传成功类结果（ok/skipped/overwritten）
+   写入 `pending_delete`，到 `after_upload` 后删除本地文件；失败按 `retry_interval`
+   重试并将警告并入下一批报告。`delete.enabled = false` 时永不删除本地文件，启动时
+   清空存量 `pending_delete` 行，防止旧调度残留。
 5. **批次**：待上报队列持久化；达到 `batch_size` 或空闲 `idle_flush` 或关闭时 flush。
    报告正文两种模式完全一致；`delivery = "email"` 时邮件发送失败按 1m/5m/15m 退避，
    最多 5 次，之后合并进后续批次（不丢数据）；`delivery = "log"` 时 CSV 附件不适用，
@@ -198,6 +201,9 @@ sudo systemctl status ftpup
 ## 已知限制
 
 - Windows 下仅按命名规则忽略隐藏文件（不读取隐藏属性）。
+- `delete.enabled = false` 时 watch dir 只增不减，需自行管理本地磁盘空间；
+  重启后所有存量文件会重新 Stat 远程（通常命中 `skipped_same`/`skipped_exists`，
+  不重传但会写入历史行）。
 - 按决策跳过 SFTP host key 与 FTPS 证书校验，仅适用于受控网络。
 - `tls = "explicit-if-available"` 是尽力加密：主动攻击者伪造 `AUTH TLS` 的 5xx 响应可
   诱导回退明文；对安全要求高的场景请使用 `ftps` 强制加密。

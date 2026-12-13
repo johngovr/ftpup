@@ -50,6 +50,7 @@ verify_retries          = 0              # extra stat retries after upload when 
 failed_dir              = ""             # empty = <watch dir>/../ftpup-failed
 
 [delete]
+enabled         = true   # false = 上传成功后保留本地文件
 after_upload   = "5m"
 retry_interval = "1m"
 

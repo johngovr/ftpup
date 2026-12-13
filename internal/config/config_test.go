@@ -56,6 +56,9 @@ func TestLoadDefaultsAndPaths(t *testing.T) {
 	if cfg.Delete.AfterUpload.D() != 5*time.Minute {
 		t.Fatalf("after_upload = %v", cfg.Delete.AfterUpload.D())
 	}
+	if !cfg.Delete.Enabled {
+		t.Fatal("delete.enabled defaults to true")
+	}
 	if len(cfg.Remote.RetryBackoffDurations) != 3 || cfg.Remote.RetryBackoffDurations[2] != 2*time.Minute {
 		t.Fatalf("backoff = %v", cfg.Remote.RetryBackoffDurations)
 	}
