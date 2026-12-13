@@ -1,11 +1,13 @@
 # ---- Local scratch / test output ----
 /.tmp/
+/test/
 
 # ---- Build output ----
 /bin/
 /dist/
 /out/
 /build/
+/deploy/
 *.exe
 *.dll
 
