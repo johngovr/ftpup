@@ -57,17 +57,19 @@ func NewFactory(cfg config.Remote, secrets *config.Secrets, log Logger) Factory 
 		case "ftp", "ftps":
 			return newFTPTarget(cfg, secrets.FTPPassword, log), nil
 		case "sftp":
-			return newSFTPTarget(cfg, secrets.SFTPPassword, secrets.SFTPKeyPassphrase)
+			return newSFTPTarget(cfg, secrets.SFTPPassword, secrets.SFTPKeyPassphrase, log)
 		default:
 			return nil, fmt.Errorf("unsupported protocol %q", cfg.Protocol)
 		}
 	}
 }
 
-// progressReader tracks the last successful read for stall detection.
+// progressReader tracks bytes read and the last successful read for stall
+// detection.
 type progressReader struct {
-	r    io.Reader
-	last atomic.Int64
+	r     io.Reader
+	last  atomic.Int64
+	total atomic.Int64
 }
 
 func newProgressReader(r io.Reader) *progressReader {
@@ -80,12 +82,121 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.r.Read(b)
 	if n > 0 {
 		p.last.Store(time.Now().UnixNano())
+		p.total.Add(int64(n))
 	}
 	return n, err
 }
 
 func (p *progressReader) idle() time.Duration {
 	return time.Since(time.Unix(0, p.last.Load()))
+}
+
+func (p *progressReader) bytes() int64 {
+	return p.total.Load()
+}
+
+// progressThresholds are the percentages reported once per upload.
+var progressThresholds = []int{10, 25, 50, 75, 90, 100}
+
+// crossedThresholds returns the thresholds that went from "not reached" to
+// "reached" between prev and cur percent. Thresholds are returned in order.
+func crossedThresholds(prev, cur int, thresholds []int) []int {
+	var out []int
+	for _, th := range thresholds {
+		if prev < th && cur >= th {
+			out = append(out, th)
+		}
+	}
+	return out
+}
+
+// percentOf returns read as a percentage of total, capped at 100.
+func percentOf(read, total int64) int {
+	if total <= 0 {
+		return 0
+	}
+	pct := int(read * 100 / total)
+	if pct > 100 {
+		pct = 100
+	}
+	return pct
+}
+
+// progressReporter logs upload progress on threshold crossings and a periodic
+// heartbeat. It is safe to Close more than once.
+type progressReporter struct {
+	done chan struct{}
+	once sync.Once
+}
+
+// startProgressReporter starts a goroutine that reports progress for one
+// transfer. Passing a nil logger makes it a no-op.
+func startProgressReporter(ctx context.Context, log Logger, local, remote string, size int64,
+	pr *progressReader, heartbeat time.Duration) *progressReporter {
+
+	r := &progressReporter{done: make(chan struct{})}
+	if log == nil {
+		return r
+	}
+	if heartbeat <= 0 {
+		heartbeat = 30 * time.Second
+	}
+	start := time.Now()
+	lastHeartbeat := start
+	lastBytes := int64(0)
+	lastAt := start
+	prevPct := 0
+
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.done:
+				return
+			case now := <-ticker.C:
+				read := pr.bytes()
+				pct := percentOf(read, size)
+				if size > 0 {
+					for _, th := range crossedThresholds(prevPct, pct, progressThresholds) {
+						log.Debugf("upload progress local=%s remote=%s percent=%d transferred=%d total=%d elapsed=%s",
+							local, remote, th, read, size, now.Sub(start).Round(time.Second))
+					}
+					prevPct = pct
+				}
+				if now.Sub(lastHeartbeat) >= heartbeat {
+					rate := float64(0)
+					if secs := now.Sub(lastAt).Seconds(); secs > 0 {
+						rate = float64(read-lastBytes) / secs
+					}
+					log.Debugf("upload heartbeat local=%s remote=%s percent=%d transferred=%d total=%d elapsed=%s rate=%s",
+						local, remote, pct, read, size, now.Sub(start).Round(time.Second), formatRate(rate))
+					lastHeartbeat = now
+					lastBytes = read
+					lastAt = now
+				}
+			}
+		}
+	}()
+	return r
+}
+
+func (r *progressReporter) Close() {
+	r.once.Do(func() { close(r.done) })
+}
+
+// formatRate renders a bytes-per-second rate for debug logs.
+func formatRate(bytesPerSecond float64) string {
+	switch {
+	case bytesPerSecond >= 1<<20:
+		return fmt.Sprintf("%.1fMB/s", bytesPerSecond/(1<<20))
+	case bytesPerSecond >= 1<<10:
+		return fmt.Sprintf("%.1fKB/s", bytesPerSecond/(1<<10))
+	default:
+		return fmt.Sprintf("%.0fB/s", bytesPerSecond)
+	}
 }
 
 // watchdog cancels the operation and calls onStall when no progress is made
@@ -97,7 +208,9 @@ type watchdog struct {
 	once    sync.Once
 }
 
-func startWatchdog(ctx context.Context, stall time.Duration, pr *progressReader, cancel context.CancelFunc, onStall func()) *watchdog {
+func startWatchdog(ctx context.Context, stall time.Duration, pr *progressReader, cancel context.CancelFunc,
+	onStall func(), log Logger, what string) *watchdog {
+
 	w := &watchdog{stop: make(chan struct{})}
 	if stall <= 0 {
 		return w
@@ -114,6 +227,9 @@ func startWatchdog(ctx context.Context, stall time.Duration, pr *progressReader,
 			case <-t.C:
 				if pr.idle() >= stall {
 					w.stalled.Store(true)
+					if log != nil {
+						log.Debugf("transfer stalled %s idle=%s threshold=%s", what, pr.idle().Round(time.Second), stall)
+					}
 					if onStall != nil {
 						onStall()
 					}

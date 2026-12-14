@@ -131,6 +131,14 @@ func (s *Scanner) Scan(now time.Time) []string {
 	}
 	s.firstScan = false
 	sort.Strings(eligible)
+	if len(eligible) > 0 {
+		s.log.Debugf("scan found=%d eligible=%d", len(found), len(eligible))
+		for _, p := range eligible {
+			if e, ok := s.files[p]; ok {
+				s.log.Debugf("scan eligible file=%s size=%d stable_for=%s", p, e.size, now.Sub(e.stableSince).Round(time.Second))
+			}
+		}
+	}
 	return eligible
 }
 
@@ -142,6 +150,7 @@ func (s *Scanner) Rearm(path string) {
 	if e, ok := s.files[path]; ok {
 		e.emitted = false
 		e.stableSince = s.clock.Now()
+		s.log.Debugf("rearm path=%s", path)
 	}
 }
 

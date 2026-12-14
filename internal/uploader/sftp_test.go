@@ -103,7 +103,7 @@ func TestSFTPTargetUploadStatAndMkdir(t *testing.T) {
 	cfg.BasePath = "/"
 	cfg.ConnectTimeoutSeconds = 5
 
-	target, err := newSFTPTarget(cfg, "pass", "")
+	target, err := newSFTPTarget(cfg, "pass", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

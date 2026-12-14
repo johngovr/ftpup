@@ -97,6 +97,11 @@ func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail 
 		FailedDir:         cfg.Remote.FailedDir,
 		UseFSNotify:       true,
 	}, nil, log)
+	a.log.Debugf("startup summary roots=%d recursive=%t concurrency=%d delete=%t delete_after=%s retries=%d retry_backoff=%d log_level=%s",
+		len(cfg.Watch.Roots()), cfg.Watch.Recursive, cfg.Remote.Concurrency, cfg.Delete.Enabled,
+		cfg.Delete.AfterUpload.D(), cfg.Remote.Retries, len(cfg.Remote.RetryBackoffDurations), cfg.General.LogLevel)
+	a.log.Debugf("startup paths state_db=%s failed_dir=%s report_batch=%d report_idle=%s",
+		cfg.General.StateDB, cfg.Remote.FailedDir, cfg.Report.BatchSize, cfg.Report.IdleFlush.D())
 	return a
 }
 
@@ -173,7 +178,11 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		// A file can appear in several runs before a batch flush; keep
 		// only the newest record per path in the report.
+		before := len(items)
 		items = dedupePendingReport(items)
+		if len(items) != before {
+			a.log.Debugf("report dedupe before=%d after=%d", before, len(items))
+		}
 		seq, err := a.store.BatchSeq()
 		if err != nil {
 			a.log.Errorf("load batch seq: %v", err)
@@ -193,18 +202,24 @@ func (a *App) Run(ctx context.Context) error {
 			RemoteURL:     a.cfg.RemoteURL(),
 			CSV:           a.cfg.Report.CSVAttachment,
 		}
+		a.log.Debugf("report build batch seq=%d items=%d deletes=%d warnings=%d", batch.Seq, len(items), len(deletes), len(batch.Warnings))
 		select {
 		case mailReqs <- batch:
 			pendingMail = true
 			pendingMaxID = items[len(items)-1].ID
+			a.log.Debugf("report queued seq=%d", batch.Seq)
 		default:
+			a.log.Debugf("report deferred: mail channel busy")
 			mailAttempts--
 		}
 	}
 
 	a.processDeletes(a.clock.Now())
 	a.pruneHistory()
-	if a.pendingReportLen() >= a.cfg.Report.BatchSize {
+	pendingAtStart := a.pendingReportLen()
+	a.log.Debugf("report pending at startup count=%d batch_size=%d", pendingAtStart, a.cfg.Report.BatchSize)
+	if pendingAtStart >= a.cfg.Report.BatchSize {
+		a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", pendingAtStart, a.cfg.Report.BatchSize)
 		triggerMail()
 	}
 
@@ -226,15 +241,22 @@ func (a *App) Run(ctx context.Context) error {
 			delete(inflight, r.path)
 			a.handleResult(r)
 			lastActivity = a.clock.Now()
-			if a.pendingReportLen() >= a.cfg.Report.BatchSize {
+			if n := a.pendingReportLen(); n >= a.cfg.Report.BatchSize {
+				a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", n, a.cfg.Report.BatchSize)
 				triggerMail()
 			}
 		case <-deleteTicker.C:
 			a.processDeletes(a.clock.Now())
 		case <-idleTicker.C:
-			if a.pendingReportLen() > 0 &&
-				a.clock.Now().Sub(lastActivity) >= a.cfg.Report.IdleFlush.D() {
-				triggerMail()
+			if n := a.pendingReportLen(); n > 0 {
+				idle := a.clock.Now().Sub(lastActivity)
+				threshold := a.cfg.Report.IdleFlush.D()
+				if idle >= threshold {
+					a.log.Debugf("report idle flush triggered after=%s threshold=%s pending=%d", idle.Round(time.Second), threshold, n)
+					triggerMail()
+				} else {
+					a.log.Debugf("report idle wait idle=%s threshold=%s pending=%d", idle.Round(time.Second), threshold, n)
+				}
 			}
 			a.processDeletes(a.clock.Now())
 		case <-historyTicker.C:
@@ -269,6 +291,7 @@ func (a *App) Run(ctx context.Context) error {
 						idx = 0
 					}
 					mailRetryAt = a.clock.Now().Add(mailBackoff[idx])
+					a.log.Debugf("report retry scheduled at=%s attempt=%d/%d", mailRetryAt.Format(time.RFC3339), mailAttempts, maxMailTries)
 				} else {
 					a.log.Errorf("giving up on batch mail after %d attempts; will merge into a later batch", maxMailTries)
 					mailAttempts = 0
@@ -287,6 +310,7 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 	scanWG, workerWG *sync.WaitGroup, results chan result,
 	mailReqs chan mailer.Batch, mailResults chan error, pendingMail *bool, pendingMaxID *int64) {
 
+	a.log.Debugf("shutdown begin: stop accepting jobs")
 	close(jobs)
 
 	// Drain results so workers never block on a full channel while the main
@@ -304,6 +328,7 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 
 	done := make(chan struct{})
 	go func() { workerWG.Wait(); close(done) }()
+	a.log.Debugf("shutdown: waiting for in-flight workers (grace=%s)", shutdownGrace)
 	select {
 	case <-done:
 	case <-time.After(shutdownGrace):
@@ -313,9 +338,11 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 	}
 	close(drainStop)
 	scanWG.Wait()
+	a.log.Debugf("shutdown: workers drained")
 
 	if a.cfg.Report.FlushOnShutdown {
 		if *pendingMail {
+			a.log.Debugf("shutdown flush: waiting for in-flight batch")
 			select {
 			case err := <-mailResults:
 				*pendingMail = false
@@ -333,6 +360,7 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 		if err != nil {
 			a.log.Errorf("load pending report: %v", err)
 		} else if len(items) > 0 {
+			a.log.Debugf("shutdown flush begin pending=%d", len(items))
 			seq, serr := a.store.BatchSeq()
 			deletes, derr := a.store.PendingDeletes()
 			switch {
@@ -355,6 +383,7 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 					a.log.Errorf("complete batch: %v", cerr)
 				} else {
 					a.clearWarnings()
+					a.log.Debugf("shutdown flush done items=%d", len(items))
 				}
 			}
 		}
@@ -364,7 +393,11 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 
 func (a *App) mailWorker(reqs <-chan mailer.Batch, results chan<- error) {
 	for b := range reqs {
-		results <- a.mail.Send(b)
+		a.log.Debugf("report send begin seq=%d items=%d", b.Seq, len(b.Items))
+		started := time.Now()
+		err := a.mail.Send(b)
+		a.log.Debugf("report send done seq=%d err=%v elapsed=%s", b.Seq, err, time.Since(started).Round(time.Millisecond))
+		results <- err
 	}
 }
 
@@ -377,12 +410,14 @@ func (a *App) worker(ctx context.Context, jobs <-chan string, results chan<- res
 	for {
 		select {
 		case <-ctx.Done():
+			a.log.Debugf("worker exit on context cancel; closing target")
 			if t != nil {
 				_ = t.Close()
 			}
 			return
 		case p, ok := <-jobs:
 			if !ok {
+				a.log.Debugf("worker exit on closed job channel; closing target")
 				if t != nil {
 					_ = t.Close()
 				}
@@ -398,6 +433,7 @@ func (a *App) worker(ctx context.Context, jobs <-chan string, results chan<- res
 			}
 			r := a.process(ctx, t, p)
 			if r.reconnect && t != nil {
+				a.log.Debugf("reconnect: closing target after %s", p)
 				_ = t.Close()
 				t = nil
 			}
@@ -410,10 +446,13 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 	info, err := os.Stat(local)
 	if err != nil {
 		// File vanished before upload; nothing to report.
+		a.log.Debugf("skip local=%s: file vanished before upload (%v)", local, err)
 		return result{path: local}
 	}
 	start := a.clock.Now()
 	remote := a.remotePath(local)
+	a.log.Debugf("process start local=%s size=%d mtime=%s remote=%s",
+		local, info.Size(), info.ModTime().Format(time.RFC3339), remote)
 	var status state.Status
 	var lastErr error
 	attempts := 0
@@ -424,22 +463,29 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 			if idx >= len(a.cfg.Remote.RetryBackoffDurations) {
 				idx = len(a.cfg.Remote.RetryBackoffDurations) - 1
 			}
-			if !sleepCtx(ctx, a.cfg.Remote.RetryBackoffDurations[idx]) {
+			delay := a.cfg.Remote.RetryBackoffDurations[idx]
+			a.log.Debugf("retry %s in %s (attempt %d/%d)", local, delay, attempts+1, a.cfg.Remote.Retries+1)
+			if !sleepCtx(ctx, delay) {
+				a.log.Debugf("retry backoff interrupted local=%s; abandon", local)
 				return result{path: local, aborted: true}
 			}
 		}
 		attempts++
+		a.log.Debugf("upload attempt begin local=%s remote=%s attempt=%d/%d", local, remote, attempts, a.cfg.Remote.Retries+1)
 		status, lastErr = a.attempt(ctx, t, local, remote, info)
 		if lastErr == nil {
 			break
 		}
 		if ctx.Err() != nil {
+			a.log.Debugf("upload interrupted local=%s attempt=%d reason=%v", local, attempts, ctx.Err())
 			return result{path: local, aborted: true}
 		}
 		a.log.Warnf("upload %s attempt %d/%d failed: %v", local, attempts, a.cfg.Remote.Retries+1, lastErr)
 	}
 
 	if lastErr == nil {
+		a.log.Debugf("process done local=%s status=%s attempts=%d elapsed=%s",
+			local, status, attempts, a.clock.Now().Sub(start).Round(time.Millisecond))
 		return result{
 			path: local,
 			item: state.ReportItem{
@@ -457,6 +503,8 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 		}
 	}
 
+	a.log.Debugf("process failed local=%s attempts=%d elapsed=%s error=%v",
+		local, attempts, a.clock.Now().Sub(start).Round(time.Millisecond), lastErr)
 	dest, moveErr := a.moveToFailed(local)
 	if moveErr != nil {
 		a.log.Errorf("failed to move %s to failed dir: %v; leaving in place", local, moveErr)
@@ -488,20 +536,28 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 		sameSize := rf.Size == info.Size()
 		sameTime := !rf.ModTime.IsZero() &&
 			absDuration(rf.ModTime.Sub(info.ModTime())) <= a.cfg.Remote.MTIMETolerance()
+		a.log.Debugf("remote stat %s: size=%d mtime=%s (local size=%d mtime=%s dt=%s)",
+			remote, rf.Size, rf.ModTime.Format(time.RFC3339), info.Size(), info.ModTime().Format(time.RFC3339),
+			rf.ModTime.Sub(info.ModTime()).Round(time.Millisecond))
 		if sameSize && sameTime {
+			a.log.Debugf("remote %s: same size/mtime; skipped_same", remote)
 			return state.StatusSkippedSame, nil
 		}
 		if a.cfg.Remote.ExistPolicy == "skip" {
+			a.log.Debugf("remote %s: exists; skipped_exists", remote)
 			return state.StatusSkippedExists, nil
 		}
+		a.log.Debugf("remote %s: differs; overwrite", remote)
 		if err := a.upload(ctx, t, local, remote, info.Size()); err != nil {
 			return "", err
 		}
 		return state.StatusOverwritten, nil
 	}
 	if !errors.Is(err, uploader.ErrNotExist) {
+		a.log.Debugf("remote stat %s failed: %v", remote, err)
 		return "", err
 	}
+	a.log.Debugf("remote %s: not found; upload as new", remote)
 	if err := a.upload(ctx, t, local, remote, info.Size()); err != nil {
 		return "", err
 	}
@@ -509,6 +565,8 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 }
 
 func (a *App) upload(ctx context.Context, t uploader.Target, local, remote string, size int64) error {
+	a.log.Debugf("upload begin local=%s remote=%s size=%d atomic=%t stall=%s",
+		local, remote, size, a.cfg.Remote.AtomicUpload, a.cfg.Remote.StallTimeout())
 	return t.Upload(ctx, local, remote, uploader.UploadOptions{
 		Size:         size,
 		Atomic:       a.cfg.Remote.AtomicUpload,
@@ -518,9 +576,11 @@ func (a *App) upload(ctx context.Context, t uploader.Target, local, remote strin
 
 func (a *App) handleResult(r result) {
 	if r.aborted {
+		a.log.Debugf("result aborted local=%s; dropped", r.path)
 		return
 	}
 	if r.moveFailed {
+		a.log.Debugf("rearm local=%s reason=move to failed dir failed", r.path)
 		a.scan.Rearm(r.path)
 		return
 	}
@@ -536,9 +596,17 @@ func (a *App) handleResult(r result) {
 			deleteAt = &t
 		}
 	}
+	if deleteAt != nil {
+		a.log.Debugf("schedule delete local=%s delete_at=%s after=%s",
+			r.item.Path, deleteAt.Format(time.RFC3339), a.cfg.Delete.AfterUpload.D())
+	}
 	if err := a.store.RecordResult(r.item, deleteAt); err != nil {
 		a.log.Errorf("record result for %s: %v", r.item.Path, err)
+		a.log.Debugf("rearm local=%s reason=record result failed", r.item.Path)
 		a.scan.Rearm(r.path)
+	} else {
+		a.log.Debugf("record result local=%s status=%s delete_scheduled=%t",
+			r.item.Path, r.item.Status, deleteAt != nil)
 	}
 }
 
@@ -572,22 +640,31 @@ func (a *App) relativeToRoot(local string) string {
 func (a *App) moveToFailed(local string) (string, error) {
 	rel := a.relativeToRoot(local)
 	dest := filepath.Join(a.cfg.Remote.FailedDir, rel)
+	a.log.Debugf("move to failed begin src=%s dest=%s", local, dest)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		a.log.Debugf("move to failed: mkdir %s failed: %v", filepath.Dir(dest), err)
 		return "", err
 	}
 	if _, err := os.Stat(dest); err == nil {
 		ext := filepath.Ext(dest)
 		base := strings.TrimSuffix(dest, ext)
 		dest = fmt.Sprintf("%s.%s%s", base, a.clock.Now().Format("20060102-150405"), ext)
+		a.log.Debugf("move to failed: destination exists; rename target to %s", dest)
 	}
 	if err := os.Rename(local, dest); err != nil {
+		a.log.Debugf("rename %s -> %s failed (%v); fallback copy", local, dest, err)
 		if cerr := copyFile(local, dest); cerr != nil {
 			return "", cerr
 		}
+		a.log.Debugf("copy fallback done %s -> %s", local, dest)
 		if rerr := os.Remove(local); rerr != nil {
 			return "", rerr
 		}
+		a.log.Debugf("remove source after copy %s", local)
+	} else {
+		a.log.Debugf("rename ok %s -> %s", local, dest)
 	}
+	a.log.Debugf("move to failed done src=%s dest=%s", local, dest)
 	return dest, nil
 }
 
@@ -637,6 +714,7 @@ func (a *App) processDeletes(now time.Time) {
 		}
 		if _, err := os.Stat(pd.Path); err != nil {
 			if os.IsNotExist(err) {
+				a.log.Debugf("delete skip local=%s: already gone; drop pending record", pd.Path)
 				if derr := a.store.RemovePendingDelete(pd.Path); derr != nil {
 					a.log.Errorf("remove pending delete %s: %v", pd.Path, derr)
 					continue
@@ -645,11 +723,16 @@ func (a *App) processDeletes(now time.Time) {
 			}
 			continue
 		}
+		a.log.Debugf("delete due local=%s uploaded_at=%s waited=%s attempts=%d",
+			pd.Path, pd.UploadedAt.Format(time.RFC3339), now.Sub(pd.UploadedAt).Round(time.Second), pd.Attempts)
+		a.log.Debugf("delete begin local=%s", pd.Path)
+		started := time.Now()
 		if err := os.Remove(pd.Path); err != nil {
 			a.lastDeleteTry[pd.Path] = now
 			if ierr := a.store.IncrementDeleteAttempts(pd.Path); ierr != nil {
 				a.log.Errorf("increment delete attempts %s: %v", pd.Path, ierr)
 			}
+			a.log.Debugf("delete retry local=%s in=%s attempts=%d", pd.Path, a.cfg.Delete.RetryInterval.D(), pd.Attempts+1)
 			a.addWarning(fmt.Sprintf("删除失败 %s: %v", pd.Path, err))
 			a.log.Warnf("delete %s failed: %v", pd.Path, err)
 			continue
@@ -659,6 +742,7 @@ func (a *App) processDeletes(now time.Time) {
 			continue
 		}
 		delete(a.lastDeleteTry, pd.Path)
+		a.log.Debugf("delete ok local=%s elapsed=%s", pd.Path, time.Since(started).Round(time.Millisecond))
 		a.log.Infof("deleted %s after upload", pd.Path)
 	}
 }
@@ -667,6 +751,11 @@ func (a *App) recover() {
 	if !a.cfg.Delete.Enabled {
 		// Drop rows scheduled by an earlier run with deletion enabled so
 		// they cannot fire once the switch is turned back on.
+		if pending, err := a.store.PendingDeletes(); err != nil {
+			a.log.Errorf("load pending deletes: %v", err)
+		} else if len(pending) > 0 {
+			a.log.Debugf("delete disabled; clearing %d pending records", len(pending))
+		}
 		if err := a.store.ClearPendingDeletes(); err != nil {
 			a.log.Errorf("clear pending deletes: %v", err)
 		}
@@ -678,6 +767,7 @@ func (a *App) recover() {
 	} else {
 		for _, pd := range pending {
 			if _, err := os.Stat(pd.Path); os.IsNotExist(err) {
+				a.log.Debugf("drop stale pending delete %s", pd.Path)
 				if derr := a.store.RemovePendingDelete(pd.Path); derr != nil {
 					a.log.Errorf("remove pending delete %s: %v", pd.Path, derr)
 				}

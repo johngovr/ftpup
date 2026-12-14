@@ -131,6 +131,7 @@ func (t *ftpTarget) finishConnect(c *ftp.ServerConn, secured bool) {
 	t.client = c
 	t.secured = secured
 	t.mu.Unlock()
+	t.debugf("connected to %s secured=%t", t.addr(), secured)
 }
 
 func (t *ftpTarget) connect(ctx context.Context) (*ftp.ServerConn, error) {
@@ -138,6 +139,7 @@ func (t *ftpTarget) connect(ctx context.Context) (*ftp.ServerConn, error) {
 	if t.client != nil {
 		c := t.client
 		t.mu.Unlock()
+		t.debugf("connect: reuse cached FTP connection to %s", t.addr())
 		return c, nil
 	}
 	t.secured = false
@@ -239,6 +241,7 @@ func (t *ftpTarget) closeConn() {
 	}
 	t.client = nil
 	t.secured = false
+	t.debugf("closed FTP connection to %s", t.addr())
 }
 
 func (t *ftpTarget) Stat(ctx context.Context, remotePath string) (RemoteFile, error) {
@@ -248,21 +251,26 @@ func (t *ftpTarget) Stat(ctx context.Context, remotePath string) (RemoteFile, er
 	}
 	entry, err := c.GetEntry(remotePath)
 	if err == nil {
+		t.debugf("remote stat %s: size=%d mtime=%s", remotePath, entry.Size, entry.Time.Format(time.RFC3339))
 		return RemoteFile{Size: int64(entry.Size), ModTime: entry.Time}, nil
 	}
 	if connDead(err) {
+		t.debugf("connection dead during stat %s (%v); dropping cached connection", remotePath, err)
 		t.closeConn()
 	}
 	if isNotFound(err) {
+		t.debugf("remote stat %s: not found", remotePath)
 		return RemoteFile{}, ErrNotExist
 	}
 	if isUnsupported(err) {
 		size, serr := c.FileSize(remotePath)
 		if serr != nil {
 			if isNotFound(serr) {
+				t.debugf("remote stat %s: not found", remotePath)
 				return RemoteFile{}, ErrNotExist
 			}
 			if connDead(serr) {
+				t.debugf("connection dead during size %s (%v); dropping cached connection", remotePath, serr)
 				t.closeConn()
 			}
 			return RemoteFile{}, fmt.Errorf("ftp size %s: %w", remotePath, serr)
@@ -271,9 +279,11 @@ func (t *ftpTarget) Stat(ctx context.Context, remotePath string) (RemoteFile, er
 		if terr != nil {
 			tm = time.Time{}
 		}
+		t.debugf("remote stat %s: size=%d mtime=%s (via SIZE/MDTM)", remotePath, size, tm.Format(time.RFC3339))
 		return RemoteFile{Size: size, ModTime: tm}, nil
 	}
 	if connDead(err) {
+		t.debugf("connection dead during stat %s (%v); dropping cached connection", remotePath, err)
 		t.closeConn()
 	}
 	return RemoteFile{}, fmt.Errorf("ftp stat %s: %w", remotePath, err)
@@ -307,6 +317,7 @@ func (t *ftpTarget) MkdirAll(ctx context.Context, remoteDir string) error {
 	if remoteDir == "." || remoteDir == "/" || remoteDir == "" {
 		return nil
 	}
+	t.debugf("mkdir remote dir=%s", remoteDir)
 	cur := ""
 	if strings.HasPrefix(remoteDir, "/") {
 		cur = "/"
@@ -323,6 +334,7 @@ func (t *ftpTarget) MkdirAll(ctx context.Context, remoteDir string) error {
 }
 
 func (t *ftpTarget) Upload(ctx context.Context, localPath, remotePath string, opts UploadOptions) error {
+	t.debugf("upload begin local=%s remote=%s size=%d atomic=%t stall=%s", localPath, remotePath, opts.Size, opts.Atomic, opts.StallTimeout)
 	c, err := t.connect(ctx)
 	if err != nil {
 		return err
@@ -334,17 +346,21 @@ func (t *ftpTarget) Upload(ctx context.Context, localPath, remotePath string, op
 		temp := remotePath + ".ftpup-tmp"
 		// Best-effort cleanup of a leftover temp from an earlier interrupted
 		// run; the name is deterministic so a stale temp is recognizable.
+		t.debugf("atomic upload: remove stale temp %s", temp)
 		_ = c.Delete(temp)
 		if err := t.store(ctx, c, localPath, temp, opts); err != nil {
 			_ = c.Delete(temp)
 			return err
 		}
 		if err := c.Rename(temp, remotePath); err != nil {
+			t.debugf("atomic rename %s -> %s failed (%v); falling back to direct overwrite", temp, remotePath, err)
 			_ = c.Delete(temp)
 			// D7: fall back to a direct overwrite when rename is unsupported.
 			if err2 := t.store(ctx, c, localPath, remotePath, opts); err2 != nil {
 				return err2
 			}
+		} else {
+			t.debugf("atomic rename ok %s -> %s", temp, remotePath)
 		}
 		return t.verify(ctx, remotePath, opts.Size)
 	}
@@ -361,31 +377,16 @@ func (t *ftpTarget) store(ctx context.Context, c *ftp.ServerConn, localPath, rem
 	}
 	defer f.Close()
 
+	t.debugf("upload store begin local=%s remote=%s size=%d", localPath, remotePath, opts.Size)
 	pr := newProgressReader(f)
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	w := startWatchdog(actx, opts.StallTimeout, pr, cancel, t.closeConn)
+	w := startWatchdog(actx, opts.StallTimeout, pr, cancel, t.closeConn, t.log,
+		fmt.Sprintf("local=%s remote=%s", localPath, remotePath))
 	defer w.Close()
 
-	// Progress log so long transfers stay observable (debug level): the
-	// FTP library gives no intermediate feedback during io.Copy.
-	progDone := make(chan struct{})
-	go func() {
-		tick := time.NewTicker(30 * time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-actx.Done():
-				return
-			case <-progDone:
-				return
-			case <-tick.C:
-				mb := float64(opts.Size) / 1e6
-				t.debugf("upload %s -> %s: %.1f MB in %s", localPath, remotePath, mb, opts.StallTimeout)
-			}
-		}
-	}()
-	defer close(progDone)
+	reporter := startProgressReporter(actx, t.log, localPath, remotePath, opts.Size, pr, 30*time.Second)
+	defer reporter.Close()
 
 	// The FTP library's io.Copy ignores ctx, so an in-flight transfer would
 	// otherwise only stop at the stall timeout or the shutdown grace
@@ -395,23 +396,39 @@ func (t *ftpTarget) store(ctx context.Context, c *ftp.ServerConn, localPath, rem
 	go func() {
 		select {
 		case <-actx.Done():
+			t.debugf("upload aborted by context local=%s remote=%s; closing connection", localPath, remotePath)
 			t.closeConn()
 		case <-abort:
 		}
 	}()
 	defer close(abort)
 
+	started := time.Now()
 	if err := c.Stor(remotePath, pr); err != nil {
 		if connDead(err) {
+			t.debugf("connection dead during upload (%v); dropping cached connection", err)
 			t.closeConn()
 		}
 		return classify(err, w)
 	}
+	elapsed := time.Since(started)
+	rate := float64(0)
+	if secs := elapsed.Seconds(); secs > 0 {
+		rate = float64(pr.bytes()) / secs
+	}
+	t.debugf("upload complete local=%s remote=%s percent=%d bytes=%d elapsed=%s rate=%s",
+		localPath, remotePath, percentOf(pr.bytes(), opts.Size), pr.bytes(), elapsed.Round(time.Millisecond), formatRate(rate))
 	return nil
 }
 
 func (t *ftpTarget) verify(ctx context.Context, remotePath string, expected int64) error {
-	return verifyRemote(ctx, t.Stat, remotePath, expected, t.cfg.VerifyRetries)
+	t.debugf("verify start remote=%s expected=%d retries=%d", remotePath, expected, t.cfg.VerifyRetries)
+	if err := verifyRemote(ctx, t.Stat, remotePath, expected, t.cfg.VerifyRetries); err != nil {
+		t.debugf("verify failed remote=%s: %v", remotePath, err)
+		return err
+	}
+	t.debugf("verify ok remote=%s size=%d", remotePath, expected)
+	return nil
 }
 
 func (t *ftpTarget) Rename(ctx context.Context, from, to string) error {
