@@ -64,6 +64,12 @@ delivery           = "log" # log|email：批次汇总写入日志或发送邮件
 [history]
 retention_days = 0                       # 0 = keep reported history forever
 
+[notify]
+enabled         = true                   # Windows/Linux 有显示效果；其他平台静默
+events          = ["file", "batch"]      # file|batch：单文件完成 / 批次发送成功
+include_skipped = false                  # skipped_same / skipped_exists 是否也通知
+min_interval    = "5s"                   # 窗口内的单文件通知合并为一条汇总
+
 # 仅 report.delivery = "email" 时需要；delivery = "log" 时可整段删除。
 [smtp]
 host           = "smtp.example.com"

@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 type Status string
 
@@ -24,6 +24,29 @@ const (
 	StatusOverwritten   Status = "overwritten"
 	StatusFailed        Status = "failed"
 )
+
+// Notification kinds and severities.
+const (
+	NotificationFile  = "file"
+	NotificationBatch = "batch"
+
+	SeverityInfo  = "info"
+	SeverityError = "error"
+)
+
+// Notification is a pending desktop notification produced by the daemon and
+// displayed by the notify agent.
+type Notification struct {
+	ID          int64      `json:"id"`
+	Kind        string     `json:"kind"`
+	Severity    string     `json:"severity"`
+	Title       string     `json:"title"`
+	Body        string     `json:"body"`
+	Bytes       int64      `json:"bytes"`
+	CreatedAt   time.Time  `json:"created_at,omitempty"`
+	DisplayedAt *time.Time `json:"displayed_at,omitempty"`
+	Attempts    int        `json:"attempts"`
+}
 
 // PendingDelete records a local file awaiting delayed deletion.
 type PendingDelete struct {
@@ -335,6 +358,110 @@ func (s *Store) PruneHistory(before time.Time) (int64, error) {
 	return n, nil
 }
 
+// AddNotification records a pending notification event for the notify agent.
+func (s *Store) AddNotification(n Notification) error {
+	db, err := s.conn()
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`
+		INSERT INTO notification (kind, severity, title, body, bytes, created_at, attempts)
+		VALUES (?, ?, ?, ?, ?, ?, 0)`,
+		n.Kind, n.Severity, n.Title, n.Body, n.Bytes, n.CreatedAt.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("insert notification: %w", err)
+	}
+	return nil
+}
+
+// UndisplayedNotifications returns pending notifications ordered by id.
+// A limit <= 0 means no limit.
+func (s *Store) UndisplayedNotifications(limit int) ([]Notification, error) {
+	db, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = -1
+	}
+	rows, err := db.Query(`
+		SELECT id, kind, severity, title, body, bytes, created_at, attempts
+		FROM notification
+		WHERE displayed_at IS NULL
+		ORDER BY id
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query notifications: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Notification
+	for rows.Next() {
+		var n Notification
+		var createdMS int64
+		if err := rows.Scan(&n.ID, &n.Kind, &n.Severity, &n.Title, &n.Body, &n.Bytes, &createdMS, &n.Attempts); err != nil {
+			return nil, fmt.Errorf("scan notification: %w", err)
+		}
+		n.CreatedAt = s.fromMS(createdMS)
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate notifications: %w", err)
+	}
+	return out, nil
+}
+
+// MarkNotificationDisplayed records that a notification was shown (or given
+// up on) so it is not selected again.
+func (s *Store) MarkNotificationDisplayed(id int64) error {
+	db, err := s.conn()
+	if err != nil {
+		return err
+	}
+	if _, err := db.Exec(
+		`UPDATE notification SET displayed_at = ? WHERE id = ?`,
+		time.Now().UnixMilli(), id); err != nil {
+		return fmt.Errorf("mark notification displayed: %w", err)
+	}
+	return nil
+}
+
+// NoteNotificationAttempt increments and returns the display attempt count.
+func (s *Store) NoteNotificationAttempt(id int64) (int, error) {
+	db, err := s.conn()
+	if err != nil {
+		return 0, err
+	}
+	var attempts int
+	if err := db.QueryRow(
+		`UPDATE notification SET attempts = attempts + 1 WHERE id = ? RETURNING attempts`,
+		id).Scan(&attempts); err != nil {
+		return 0, fmt.Errorf("note notification attempt: %w", err)
+	}
+	return attempts, nil
+}
+
+// PruneNotifications deletes notifications displayed before displayedBefore
+// and notifications created before createdBefore.
+func (s *Store) PruneNotifications(displayedBefore, createdBefore time.Time) (int64, error) {
+	db, err := s.conn()
+	if err != nil {
+		return 0, err
+	}
+	res, err := db.Exec(
+		`DELETE FROM notification
+		 WHERE (displayed_at IS NOT NULL AND displayed_at < ?) OR created_at < ?`,
+		displayedBefore.UnixMilli(), createdBefore.UnixMilli())
+	if err != nil {
+		return 0, fmt.Errorf("prune notifications: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("count pruned notifications: %w", err)
+	}
+	return n, nil
+}
+
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
@@ -443,6 +570,19 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_upload_record_reported ON upload_record(reported_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_upload_record_path ON upload_record(local_path, started_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_upload_record_started ON upload_record(started_at)`,
+	`CREATE TABLE IF NOT EXISTS notification (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		kind TEXT NOT NULL,
+		severity TEXT NOT NULL,
+		title TEXT NOT NULL,
+		body TEXT NOT NULL,
+		bytes INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		displayed_at INTEGER,
+		attempts INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_notification_pending ON notification(displayed_at, id)`,
+	`CREATE INDEX IF NOT EXISTS idx_notification_created ON notification(created_at)`,
 }
 
 func initSchema(db *sql.DB) error {

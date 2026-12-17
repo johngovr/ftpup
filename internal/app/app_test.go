@@ -512,3 +512,249 @@ func TestRunMultipleWatchDirs(t *testing.T) {
 		}
 	}
 }
+
+func pendingNotifications(t *testing.T, store *state.Store) []state.Notification {
+	t.Helper()
+	events, err := store.UndisplayedNotifications(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func TestFileNotificationEmitted(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	fs := uploader.NewFakeFS()
+	a, store, _ := newTestApp(t, cfg, fs)
+	clock := &fakeClock{t: time.Now()}
+	a.SetClock(clock)
+
+	local := filepath.Join(watch, "a.txt")
+	writeFile(t, local, "hello")
+	target, _ := fs.Factory()()
+
+	r := a.process(context.Background(), target, local)
+	a.handleResult(r)
+
+	events := pendingNotifications(t, store)
+	if len(events) != 1 {
+		t.Fatalf("notifications = %d, want 1", len(events))
+	}
+	n := events[0]
+	if n.Kind != state.NotificationFile || n.Severity != state.SeverityInfo {
+		t.Fatalf("event = %+v", n)
+	}
+	if !strings.Contains(n.Title, "a.txt") || !strings.Contains(n.Body, "ok") {
+		t.Fatalf("event content = %q / %q", n.Title, n.Body)
+	}
+	if n.Bytes != 5 {
+		t.Fatalf("bytes = %d, want 5", n.Bytes)
+	}
+}
+
+func TestSkippedNotificationGate(t *testing.T) {
+	dir := testutil.TempDir(t)
+	cfg := testConfig(t, filepath.Join(dir, "inbox"), filepath.Join(dir, "failed"))
+	cfg.Notify.IncludeSkipped = false
+	a, store, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+	now := time.Now()
+
+	a.handleResult(result{item: state.ReportItem{
+		Path: filepath.Join(dir, "skip.txt"), FileName: "skip.txt", Size: 1,
+		Status: state.StatusSkippedSame, StartedAt: now, FinishedAt: now,
+	}})
+	if events := pendingNotifications(t, store); len(events) != 0 {
+		t.Fatalf("skipped event emitted with include_skipped=false: %+v", events)
+	}
+
+	cfg.Notify.IncludeSkipped = true
+	a.handleResult(result{item: state.ReportItem{
+		Path: filepath.Join(dir, "skip.txt"), FileName: "skip.txt", Size: 1,
+		Status: state.StatusSkippedSame, StartedAt: now, FinishedAt: now,
+	}})
+	events := pendingNotifications(t, store)
+	if len(events) != 1 {
+		t.Fatalf("skipped event not emitted with include_skipped=true: %d", len(events))
+	}
+}
+
+func TestNotifyDisabledAndEventFilter(t *testing.T) {
+	dir := testutil.TempDir(t)
+	cfg := testConfig(t, filepath.Join(dir, "inbox"), filepath.Join(dir, "failed"))
+	cfg.Notify.Enabled = false
+	a, store, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+	now := time.Now()
+	item := state.ReportItem{
+		Path: filepath.Join(dir, "a.txt"), FileName: "a.txt", Size: 1,
+		Status: state.StatusOK, StartedAt: now, FinishedAt: now,
+	}
+	a.handleResult(result{item: item})
+	if events := pendingNotifications(t, store); len(events) != 0 {
+		t.Fatalf("notify.enabled=false still emitted %d events", len(events))
+	}
+
+	cfg.Notify.Enabled = true
+	cfg.Notify.Events = []string{"batch"}
+	a.handleResult(result{item: item})
+	if events := pendingNotifications(t, store); len(events) != 0 {
+		t.Fatalf("file event emitted when events=[batch]: %+v", events)
+	}
+}
+
+func TestRunEmitsBatchNotification(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Delete.AfterUpload = config.Duration(time.Hour)
+	cfg.Report.BatchSize = 1
+	cfg.General.LogFile = filepath.Join(dir, "ftpup.log")
+	fs := uploader.NewFakeFS()
+	a, store, _ := newTestApp(t, cfg, fs)
+
+	writeFile(t, filepath.Join(watch, "a.txt"), "hello")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	var batchEvent *state.Notification
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		events := pendingNotifications(t, store)
+		if len(events) > 0 {
+			for i := range events {
+				if events[i].Kind == state.NotificationBatch {
+					batchEvent = &events[i]
+					break
+				}
+			}
+			if batchEvent != nil {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	if batchEvent == nil {
+		t.Fatal("expected a batch notification event")
+	}
+	if !strings.Contains(batchEvent.Title, "批次 #1") || !strings.Contains(batchEvent.Body, "文件数: 1") {
+		t.Fatalf("batch event = %+v", batchEvent)
+	}
+}
+
+func TestBatchNotificationNotEmittedOnSendFailure(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Report.BatchSize = 1
+	cfg.General.LogFile = filepath.Join(dir, "ftpup.log")
+	fs := uploader.NewFakeFS()
+	a, store, mail := newTestApp(t, cfg, fs)
+	mail.err = errors.New("smtp down")
+
+	writeFile(t, filepath.Join(watch, "a.txt"), "hello")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	time.Sleep(2 * time.Second)
+	for _, n := range pendingNotifications(t, store) {
+		if n.Kind == state.NotificationBatch {
+			t.Fatalf("batch event emitted although send failed: %+v", n)
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	for _, n := range pendingNotifications(t, store) {
+		if n.Kind == state.NotificationBatch {
+			t.Fatalf("batch event emitted on shutdown although send failed: %+v", n)
+		}
+	}
+}
+
+type blockingMailer struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (m *blockingMailer) Send(mailer.Batch) error {
+	close(m.started)
+	<-m.release
+	return nil
+}
+
+func TestShutdownEmitsBatchNotificationForInFlightBatch(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Report.BatchSize = 1
+	cfg.Report.FlushOnShutdown = true
+	cfg.General.LogFile = filepath.Join(dir, "ftpup.log")
+
+	store, err := state.Load(cfg.General.StateDB, cfg.General.Location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	mail := &blockingMailer{started: make(chan struct{}), release: make(chan struct{})}
+	a := New(cfg, store, uploader.NewFakeFS().Factory(), mail, logging.NewForTest(logging.Error))
+
+	writeFile(t, filepath.Join(watch, "a.txt"), "hello")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	select {
+	case <-mail.started:
+	case <-time.After(15 * time.Second):
+		t.Fatal("batch mail did not start")
+	}
+	cancel()
+	close(mail.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+
+	events := pendingNotifications(t, store)
+	var batch *state.Notification
+	for i := range events {
+		if events[i].Kind == state.NotificationBatch {
+			batch = &events[i]
+			break
+		}
+	}
+	if batch == nil {
+		t.Fatalf("no batch notification after in-flight shutdown, events=%+v", events)
+	}
+	if !strings.Contains(batch.Title, "批次 #1") || !strings.Contains(batch.Body, "文件数: 1") {
+		t.Fatalf("batch notification = %+v", batch)
+	}
+}

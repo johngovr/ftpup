@@ -7,7 +7,8 @@
 systemd。
 
 对应文档：`.scratch/ftpup-daemon/spec.md`、`.scratch/ftpup-daemon/plan.md`、
-`.scratch/ftpup-features/spec.md`（多目录 / 类型过滤 / 校验重试）。
+`.scratch/ftpup-features/spec.md`（多目录 / 类型过滤 / 校验重试）、
+`.scratch/notify-and-history/spec.md`（桌面通知 / 历史查询与统计）。
 
 ## 快速开始
 
@@ -46,9 +47,67 @@ FTPUP_FTP_PASSWORD=... ./bin/ftpup run
 | `ftpup install [-config path] [-account user]` | 注册 Windows 服务（自动启动，失败后 5s 重启 ×3，60s 重置计数） |
 | `ftpup uninstall` | 停止并删除 Windows 服务 |
 | `ftpup validate [-config path] [-env]` | 校验配置与监听目录；`-env` 额外校验口令环境变量 |
+| `ftpup notify [-config path]` | 运行桌面通知代理（Windows / Linux；与 daemon 同一配置） |
+| `ftpup notify install\|uninstall [-config path]` | 注册/移除当前用户登录自启动（Windows：HKCU Run；Linux：systemd user unit） |
+| `ftpup history [-config path] [-db path] [-file text] [-days N] [-since t] [-until t] [-status s] [-limit N] [-json\|-csv]` | 只读查询上传历史 |
+| `ftpup stats [-config path] [-db path] [-days N] [-since t] [-until t] [-json\|-csv]` | 按自然日统计传输量（默认 7 天） |
 | `ftpup version` | 打印 version / commit / buildtime |
 
 退出码：`0` 正常，`1` 运行失败，`2` 配置错误，`3` 必需环境变量缺失，`4` 初始化失败。
+`history` / `stats` 库文件不存在或参数非法时退出码 2，无匹配记录时退出码 0。
+
+历史查询与统计示例：
+
+```bash
+ftpup history -file report -days 7          # 文件名模糊搜索（大小写不敏感子串）
+ftpup history -status failed -limit 10      # 按状态过滤，默认按完成时间倒序
+ftpup history -since 2026-12-01 -until 2026-12-17 -json
+ftpup stats -days 7                         # 每日传输量 + 合计 + 日均 + 峰值日
+ftpup stats -since 2026-12-01 -until 2026-12-17 -csv
+```
+
+`history` / `stats` 只读打开数据库（不建表、不迁移），daemon 运行时也可查询；`-db`
+覆盖 `general.state_db`（相对路径相对进程工作目录）。`stats` 的传输量只累计
+`ok` 与 `overwritten` 的大小，`skipped_*` 与 `failed` 单独计数。
+
+桌面通知代理（Windows / Linux）：
+
+```powershell
+# 注册当前用户登录自启动（无需管理员）
+.\bin\ftpup.exe notify install -config C:\ftpup\ftpup.toml
+# 立即启动代理（install 只写 Run 键，不启动当前进程）
+Start-Process .\bin\ftpup.exe -ArgumentList "notify", "-config", "C:\ftpup\ftpup.toml"
+# 取消自启动
+.\bin\ftpup.exe notify uninstall
+```
+
+桌面通知代理（Linux / Ubuntu 24.04）：
+
+```bash
+# 依赖：notify-send（libnotify-bin，Ubuntu Desktop 默认已装）与可用的会话 D-Bus
+# 写入 ~/.config/systemd/user/ftpup-notify.service 并 enable --now（无需 sudo）
+ftpup notify install -config /etc/ftpup/ftpup.toml
+systemctl --user status ftpup-notify.service
+# 取消自启动并停止代理
+ftpup notify uninstall
+```
+
+Linux 上代理通过 `notify-send --app-name=ftpup` 调用 freedesktop 通知服务，横幅由
+GNOME 显示在顶部居中（位置由桌面环境决定，应用不可指定），并受系统“请勿打扰”与
+通知设置影响。`notify install` 写入的 systemd 用户单元在 `graphical-session.target`
+之后启动、失败自动重启；单实例锁位于 `$XDG_RUNTIME_DIR/ftpup-notify.lock`。
+代理启动时会检查 `notify-send` 与会话总线，缺失时退出码 4 并在 `notify.log` 记录
+原因；若登录初期通知服务尚未就绪，代理按指数退避（2s → 最长 60s）重试，不消耗
+3 次显示失败额度。
+
+**权限要求**：daemon 写通知事件，代理还要写 `displayed_at` / `attempts`，两者必须
+能写同一个 `state_db`（含 `-wal` / `-shm`）与所在目录，且代理要能读取配置文件。
+Ubuntu 上推荐让 `ftpup.service` 以**同一桌面用户**运行（见下文部署章节）；若服务
+以系统用户 `ftpup` 运行，需自行配置共享组权限，否则代理会因数据库不可写而失败。
+
+Windows 服务运行在 session 0，无法直接向用户桌面弹通知，因此由用户会话中的
+`ftpup notify` 代理轮询事件并显示 toast；前台 `ftpup run` 与服务工作方式相同。
+Linux 服务同样没有会话总线，必须依赖桌面用户会话中的 `ftpup notify` 代理显示通知。
 
 ### 配置文件查找
 
@@ -94,6 +153,10 @@ FTPUP_FTP_PASSWORD=... ./bin/ftpup run
 | `report.delivery` | `log` | 批次汇总的输出去向：`log` 写日志；`email` 走 SMTP |
 | `report.csv_attachment` | `true` | 邮件附件 CSV（仅 `delivery = "email"` 生效） |
 | `history.retention_days` | `0` | 已上报历史的保留天数；`0` = 永久，未上报记录永不清理 |
+| `notify.enabled` | `true` | 是否产生通知事件（Windows / Linux 有显示效果，其他平台静默） |
+| `notify.events` | `["file", "batch"]` | 通知事件类型：单文件完成 / 批次发送成功 |
+| `notify.include_skipped` | `false` | `skipped_same` / `skipped_exists` 是否也通知 |
+| `notify.min_interval` | `5s` | 窗口内的单文件通知合并为一条汇总；失败与批次不合并 |
 | `smtp.*` | – | 邮件服务器与收件人（仅 `report.delivery = "email"` 时必填） |
 
 相对路径（`log_file`、`state_db`、`failed_dir`、`key_path`）相对**配置文件所在目录**解析；
@@ -130,6 +193,10 @@ $env:FTPUP_FTP_PASSWORD = "..."
 Start-Service ftpup
 Get-Service ftpup
 .\bin\ftpup.exe uninstall
+
+# 桌面通知代理（当前用户会话，登录自启动）
+.\bin\ftpup.exe notify install -config C:\ftpup\ftpup.toml
+Start-Process .\bin\ftpup.exe -ArgumentList "notify", "-config", "C:\ftpup\ftpup.toml"
 ```
 
 注意：注册表/服务环境变量需要在**系统环境变量**中设置（服务控制管理器不会继承当前
@@ -138,13 +205,32 @@ PowerShell 会话的临时变量）。可用 `setx /M FTPUP_FTP_PASSWORD "..."` 
 
 ### systemd (Ubuntu)
 
+推荐（需要桌面通知时）：让服务和通知代理以同一个桌面用户运行，二者可直接共享
+`state_db` 与配置权限，无需额外授权。
+
+```bash
+sudo install -d -o "$USER" -g "$USER" /etc/ftpup /var/lib/ftpup
+sudo install -m 0755 bin/ftpup /usr/local/bin/ftpup
+sudo install -m 0644 deploy/ftpup.service /etc/systemd/system/ftpup.service
+sudo install -o "$USER" -g "$USER" -m 0600 ftpup.toml /etc/ftpup/ftpup.toml
+sudo install -o "$USER" -g "$USER" -m 0600 ftpup.env.example /etc/ftpup/ftpup.env   # 填入真实口令
+# 覆盖 deploy/ftpup.service 中的 User=ftpup / Group=ftpup
+sudo systemctl edit ftpup   # 写入：[Service]\nUser=<你的桌面用户>\nGroup=<你的桌面用户>
+sudo systemctl daemon-reload
+sudo systemctl enable --now ftpup
+sudo systemctl status ftpup
+ftpup notify install -config /etc/ftpup/ftpup.toml
+```
+
+不需要桌面通知时也可继续使用独立的系统用户：
+
 ```bash
 sudo useradd --system --no-create-home ftpup
 sudo install -d -o ftpup -g ftpup /etc/ftpup /var/lib/ftpup
 sudo install -m 0755 bin/ftpup /usr/local/bin/ftpup
 sudo install -m 0644 deploy/ftpup.service /etc/systemd/system/ftpup.service
-sudo install -m 0600 ftpup.toml /etc/ftpup/ftpup.toml
-sudo install -m 0600 ftpup.env.example /etc/ftpup/ftpup.env   # 填入真实口令
+sudo install -o ftpup -g ftpup -m 0600 ftpup.toml /etc/ftpup/ftpup.toml
+sudo install -o ftpup -g ftpup -m 0600 ftpup.env.example /etc/ftpup/ftpup.env   # 填入真实口令
 sudo systemctl daemon-reload
 sudo systemctl enable --now ftpup
 sudo systemctl status ftpup
@@ -183,6 +269,16 @@ sudo systemctl status ftpup
    每个文件的最终结果写一行 `upload_record`；批次报告发出后才标记
    `reported_at`，历史不删除。`pending_delete` / `batch_seq` 同库持久化；数据库
    损坏时备份为 `*.corrupt-<ts>` 并以空库启动。
+7. **桌面通知**：daemon 在单文件结果落库后、批次报告发送成功并完成批次标记后写入
+   `notification` 事件（schema v2，纯增量迁移）。`ftpup notify` 在用户会话轮询事件：
+   Windows 调用 PowerShell 的 Windows.UI.Notifications（右下角，由系统决定），
+   Linux 调用 `notify-send`（GNOME 顶部居中，由系统决定）；`notify.min_interval` 内的
+   单文件事件合并为汇总，失败与批次事件不合并；显示失败最多重试 3 次，通知服务尚未
+   就绪时（如刚登录）按 2s → 最长 60s 指数退避且不计入重试额度。事件在显示 1 天后或
+   创建 7 天后清理；通知是旁路能力，写入失败不影响上传与批次发送。
+8. **历史查询**：`ftpup history` / `ftpup stats` 只读打开 state database，支持文件名
+   模糊搜索、时间范围、状态过滤与 JSON/CSV 输出；`stats` 按配置时区的自然日聚合，
+   传输量只累计 `ok` + `overwritten`。
 
 ## 日志与排障
 
@@ -196,6 +292,19 @@ sudo systemctl status ftpup
   - 上传后本地未删除：文件在 `pending_delete` 中等待 `after_upload`；删除失败会在日志
     与下一批报告中提示。
   - 文件移到 `failed_dir`：查看批次报告或日志中的错误；修复后把文件移回 watch dir 即可。
+  - 桌面没有弹通知：确认 `notify.enabled = true`、用户会话里 `ftpup notify` 正在运行
+    （Windows `notify install` 只写自启动键，不会立即启动；Linux 会 enable --now），
+    并检查系统通知设置（Linux 还需检查 GNOME“请勿打扰”）。代理日志在 `logs/notify.log`。
+    服务模式下 daemon 自身不能弹窗，必须由代理显示。
+  - Linux 代理退出码 4 / 日志提示 `notify-send not found`：安装 `libnotify-bin`；
+    提示 `no session bus`：在图形会话内启动代理（systemd user 服务会继承会话总线），
+    不要在没有 `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR` 的 SSH 会话中手动运行。
+  - Linux 代理日志提示 database locked / permission denied：daemon 与代理不是同一用户
+    且 `state_db` 权限不足，按“systemd (Ubuntu)”以同一桌面用户运行服务，或配置共享组。
+  - `history` / `stats` 报数据库不存在：错误信息会打印解析到的路径，检查 `-config`
+    是否指向右侧配置或显式传入 `-db`；历史查询只读，不会新建数据库。
+  - `history` / `stats` 看不到旧记录：`history.retention_days > 0` 时已上报旧行会被清理，
+    只保留保留期内的数据。
 - 密码不会写入配置文件、日志、邮件或进程参数；日志中出现的已注册口令会被替换为 `***`。
 
 ## 已知限制
@@ -219,7 +328,14 @@ sudo systemctl status ftpup
 - 校验仅比较远程 size，不做内容哈希（FTP 无标准化校验命令）；`verify_retries` 只缓解
   元数据延迟，不保证内容一致。
 - 无 HTTP 状态端点、无配置热加载、当前仅一个生效远程目标。
-- 无历史查询子命令；上传历史需用 SQLite 工具查看。
+- 桌面通知支持 Windows 与 Linux；需要用户会话中运行 `ftpup notify`（未运行时事件保留
+  最多 7 天，代理启动后补显）。Windows toast 以 Windows PowerShell 的 AppID 显示；
+  Linux 依赖 `notify-send`（`libnotify-bin`）与 freedesktop 通知服务，GNOME 横幅显示在
+  顶部居中（位置由桌面环境决定，非应用可控），并受系统通知/“请勿打扰”设置影响。
+  macOS 等其他平台 `notify` 命令退出码 2。Linux 上 daemon 与代理需使用同一用户（或
+  自行配置共享组权限）以共享 `state_db`。
+- `history` / `stats` 只能查询 `history.retention_days` 保留期内的记录；文件名模糊
+  匹配使用 SQLite `LIKE`，ASCII 大小写不敏感。
 
 ## 构建与测试
 
@@ -255,3 +371,18 @@ Windows PowerShell 等价：`.\build.ps1 build|test|vet|dist`。Linux shell 等�
 - AC14：Ubuntu 上 `systemd-analyze verify deploy/ftpup.service`，`systemctl start/stop`，
   确认 `SIGTERM` 优雅关闭。
 - 内存抽查：空载 `Get-Process ftpup` / `ps -o rss` 常驻 <30MB。
+
+桌面通知与历史查询手工冒烟：
+
+- 前台与服务两种模式下各触发一次单文件上传与一次批次发送，确认分别出现单文件通知
+  （文件名/大小/耗时/状态）与批次通知（批次号/文件数/总大小/耗时/成功·失败·跳过/待删除）；
+  Windows 在右下角 toast 区域，Linux/GNOME 在顶部居中通知横幅。
+- 连续上传多个小文件，确认 `min_interval` 内合并为“已上传 N 个文件，共 X”；失败事件
+  单独立即弹出。
+- `ftpup notify install` 后重新登录确认代理自启（Linux 用
+  `systemctl --user status ftpup-notify.service` 与 `~/.config/systemd/user/ftpup-notify.service`
+  确认，Windows 确认 Run 键）；重复启动代理确认第二个实例直接退出。
+- Linux：无 `notify-send` 或会话总线时启动代理退出码 4 并给出明确提示；在一次上传后
+  重启代理确认未显示事件补显；注销登录初期事件不因通知服务未就绪而丢失。
+- `ftpup history -file <name>`、`ftpup history -json`、`ftpup stats -days 7` 输出正常；
+  删除库文件后执行 `ftpup history` 确认退出码 2。

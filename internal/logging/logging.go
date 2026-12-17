@@ -48,13 +48,24 @@ type Logger struct {
 
 // New builds a logger from config. The log directory is created if needed.
 func New(cfg *config.Config) (*Logger, error) {
-	if dir := filepath.Dir(cfg.General.LogFile); dir != "" {
+	return newFile(cfg.General.LogFile, cfg)
+}
+
+// NewNotify builds the notify agent's logger. It writes next to the daemon log
+// so the two rotating files cannot interfere with each other.
+func NewNotify(cfg *config.Config) (*Logger, error) {
+	path := filepath.Join(filepath.Dir(cfg.General.LogFile), "notify.log")
+	return newFile(path, cfg)
+}
+
+func newFile(path string, cfg *config.Config) (*Logger, error) {
+	if dir := filepath.Dir(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("create log directory: %w", err)
 		}
 	}
 	lj := &lumberjack.Logger{
-		Filename:   cfg.General.LogFile,
+		Filename:   path,
 		MaxSize:    cfg.General.LogMaxSize,
 		MaxBackups: cfg.General.LogBackups,
 		LocalTime:  true,

@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# For desktop notifications on Ubuntu, run the daemon as the same user as the
+# desktop session (and use `ftpup notify install` for that user). Override via
+# `systemctl edit ftpup` with User=<desktop-user> and Group=<desktop-user>.
 User=ftpup
 Group=ftpup
 EnvironmentFile=/etc/ftpup/ftpup.env

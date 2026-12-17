@@ -14,6 +14,7 @@ import (
 
 	"github.com/johngovr/ftpup/internal/config"
 	"github.com/johngovr/ftpup/internal/mailer"
+	"github.com/johngovr/ftpup/internal/notify"
 	"github.com/johngovr/ftpup/internal/scanner"
 	"github.com/johngovr/ftpup/internal/state"
 	"github.com/johngovr/ftpup/internal/uploader"
@@ -161,6 +162,7 @@ func (a *App) Run(ctx context.Context) error {
 	pendingMail := false
 	mailAttempts := 0
 	var pendingMaxID int64
+	var inFlightBatch mailer.Batch
 	var mailRetryAt time.Time
 	shutdown := false
 
@@ -207,6 +209,7 @@ func (a *App) Run(ctx context.Context) error {
 		case mailReqs <- batch:
 			pendingMail = true
 			pendingMaxID = items[len(items)-1].ID
+			inFlightBatch = batch
 			a.log.Debugf("report queued seq=%d", batch.Seq)
 		default:
 			a.log.Debugf("report deferred: mail channel busy")
@@ -279,6 +282,8 @@ func (a *App) Run(ctx context.Context) error {
 					pendingMaxID = 0
 					mailRetryAt = time.Time{}
 					a.log.Infof("batch #%d sent", seq)
+					a.emitBatchNotification(seq, inFlightBatch.Items, inFlightBatch.PendingDelete)
+					inFlightBatch = mailer.Batch{}
 				}
 			} else {
 				a.log.Warnf("batch mail failed (attempt %d/%d): %v", mailAttempts, maxMailTries, err)
@@ -302,13 +307,14 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	a.shutdown(ctx, hardCancel, jobs, &scanWG, &workerWG, results, mailReqs, mailResults,
-		&pendingMail, &pendingMaxID)
+		&pendingMail, &pendingMaxID, &inFlightBatch)
 	return nil
 }
 
 func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs chan string,
 	scanWG, workerWG *sync.WaitGroup, results chan result,
-	mailReqs chan mailer.Batch, mailResults chan error, pendingMail *bool, pendingMaxID *int64) {
+	mailReqs chan mailer.Batch, mailResults chan error, pendingMail *bool, pendingMaxID *int64,
+	inFlightBatch *mailer.Batch) {
 
 	a.log.Debugf("shutdown begin: stop accepting jobs")
 	close(jobs)
@@ -347,9 +353,12 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 			case err := <-mailResults:
 				*pendingMail = false
 				if err == nil {
-					if _, cerr := a.store.CompleteBatch(*pendingMaxID); cerr != nil {
+					seq, cerr := a.store.CompleteBatch(*pendingMaxID)
+					if cerr != nil {
 						a.log.Errorf("complete batch: %v", cerr)
 					} else {
+						a.emitBatchNotification(seq, inFlightBatch.Items, inFlightBatch.PendingDelete)
+						*inFlightBatch = mailer.Batch{}
 						a.clearWarnings()
 					}
 				}
@@ -379,11 +388,15 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 				}
 				if err := a.mail.Send(batch); err != nil {
 					a.log.Errorf("final batch mail failed: %v", err)
-				} else if _, cerr := a.store.CompleteBatch(items[len(items)-1].ID); cerr != nil {
-					a.log.Errorf("complete batch: %v", cerr)
 				} else {
-					a.clearWarnings()
-					a.log.Debugf("shutdown flush done items=%d", len(items))
+					seq, cerr := a.store.CompleteBatch(items[len(items)-1].ID)
+					if cerr != nil {
+						a.log.Errorf("complete batch: %v", cerr)
+					} else {
+						a.emitBatchNotification(seq, batch.Items, batch.PendingDelete)
+						a.clearWarnings()
+						a.log.Debugf("shutdown flush done items=%d", len(items))
+					}
 				}
 			}
 		}
@@ -605,8 +618,35 @@ func (a *App) handleResult(r result) {
 		a.log.Debugf("rearm local=%s reason=record result failed", r.item.Path)
 		a.scan.Rearm(r.path)
 	} else {
+		a.emitFileNotification(r.item)
 		a.log.Debugf("record result local=%s status=%s delete_scheduled=%t",
 			r.item.Path, r.item.Status, deleteAt != nil)
+	}
+}
+
+// emitFileNotification records a per-file notification event. Notifications are
+// a side channel: a failure here never affects the upload outcome.
+func (a *App) emitFileNotification(item state.ReportItem) {
+	if !a.cfg.Notify.WantsEvent(state.NotificationFile) {
+		return
+	}
+	if notify.IsSkipped(item.Status) && !a.cfg.Notify.IncludeSkipped {
+		return
+	}
+	n := notify.NewFileEvent(item, a.clock.Now())
+	if err := a.store.AddNotification(n); err != nil {
+		a.log.Warnf("record file notification for %s: %v", item.Path, err)
+	}
+}
+
+// emitBatchNotification records the summary event for a sent batch.
+func (a *App) emitBatchNotification(seq int, items []state.ReportItem, pendingDelete int) {
+	if !a.cfg.Notify.WantsEvent(state.NotificationBatch) {
+		return
+	}
+	n := notify.NewBatchEvent(seq, items, pendingDelete, a.clock.Now())
+	if err := a.store.AddNotification(n); err != nil {
+		a.log.Warnf("record batch notification #%d: %v", seq, err)
 	}
 }
 

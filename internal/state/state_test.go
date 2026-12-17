@@ -297,3 +297,307 @@ func TestRecordResultIsAtomic(t *testing.T) {
 		t.Fatalf("reports = %+v", reports)
 	}
 }
+
+func TestNotificationLifecycle(t *testing.T) {
+	s := openStore(t, filepath.Join(testutil.TempDir(t), "s.db"))
+	now := time.Now().Truncate(time.Millisecond)
+
+	first := Notification{
+		Kind: NotificationFile, Severity: SeverityInfo,
+		Title: "a", Body: "body-a", Bytes: 10, CreatedAt: now,
+	}
+	second := Notification{
+		Kind: NotificationBatch, Severity: SeverityError,
+		Title: "b", Body: "body-b", Bytes: 20, CreatedAt: now.Add(time.Second),
+	}
+	if err := s.AddNotification(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddNotification(second); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.UndisplayedNotifications(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("pending notifications = %d, want 2", len(got))
+	}
+	if got[0].ID >= got[1].ID {
+		t.Fatalf("notifications not ordered by id: %+v", got)
+	}
+	if got[0].Bytes != 10 || got[1].Bytes != 20 {
+		t.Fatalf("bytes not preserved: %+v", got)
+	}
+	if !got[0].CreatedAt.Equal(now) {
+		t.Fatalf("created_at = %s, want %s", got[0].CreatedAt, now)
+	}
+
+	if err := s.MarkNotificationDisplayed(got[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := s.UndisplayedNotifications(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 1 || remaining[0].ID != got[1].ID {
+		t.Fatalf("remaining = %+v", remaining)
+	}
+
+	for want := 1; want <= 2; want++ {
+		attempts, err := s.NoteNotificationAttempt(got[1].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempts != want {
+			t.Fatalf("attempts = %d, want %d", attempts, want)
+		}
+	}
+
+	n, err := s.PruneNotifications(now.Add(time.Hour), now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("pruned = %d, want 1 (displayed row)", n)
+	}
+	remaining, err = s.UndisplayedNotifications(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 1 {
+		t.Fatalf("remaining after prune = %d, want 1", len(remaining))
+	}
+}
+
+func TestNotificationPruneByCreation(t *testing.T) {
+	s := openStore(t, filepath.Join(testutil.TempDir(t), "s.db"))
+	now := time.Now()
+	old := Notification{
+		Kind: NotificationFile, Severity: SeverityInfo,
+		Title: "old", Body: "old", CreatedAt: now.AddDate(0, 0, -8),
+	}
+	if err := s.AddNotification(old); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.PruneNotifications(now.Add(-24*time.Hour), now.AddDate(0, 0, -7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("pruned = %d, want 1", n)
+	}
+}
+
+func TestSchemaUpgradeFromV1(t *testing.T) {
+	dir := testutil.TempDir(t)
+	path := filepath.Join(dir, "s.db")
+	s := openStore(t, path)
+	now := time.Now()
+	if err := s.RecordResult(ReportItem{
+		Path: filepath.Join(dir, "a.txt"), FileName: "a.txt", Size: 5,
+		Status: StatusOK, StartedAt: now, FinishedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded := openStore(t, path)
+	var version int
+	if err := upgraded.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
+	}
+	if err := upgraded.AddNotification(Notification{
+		Kind: NotificationFile, Severity: SeverityInfo,
+		Title: "t", Body: "b", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("notification table missing after upgrade: %v", err)
+	}
+	if got := countRows(t, upgraded.db, `SELECT COUNT(*) FROM upload_record`); got != 1 {
+		t.Fatalf("upload history rows = %d, want 1", got)
+	}
+}
+
+func TestQueryHistory(t *testing.T) {
+	loc := time.UTC
+	s, err := Load(filepath.Join(testutil.TempDir(t), "s.db"), loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	base := time.Date(2026, 12, 17, 12, 0, 0, 0, loc)
+	items := []ReportItem{
+		{
+			Path: "/in/Report.csv", FileName: "Report.csv", Size: 100, Status: StatusOK,
+			RemotePath: "/up/Report.csv", StartedAt: base.Add(-3 * time.Hour),
+			FinishedAt: base.Add(-3*time.Hour + time.Minute),
+		},
+		{
+			Path: "/in/report2.csv", FileName: "report2.csv", Size: 200, Status: StatusFailed,
+			StartedAt: base.Add(-2 * time.Hour), FinishedAt: base.Add(-2*time.Hour + time.Minute),
+			Error: "boom",
+		},
+		{
+			Path: "/in/other.txt", FileName: "other.txt", Size: 300, Status: StatusSkippedSame,
+			StartedAt: base.Add(-time.Hour), FinishedAt: base.Add(-time.Hour + time.Minute),
+		},
+	}
+	for _, it := range items {
+		if err := s.RecordResult(it, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := s.QueryHistory(HistoryFilter{FileContains: "REPORT", Limit: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("fuzzy match = %d, want 2", len(got))
+	}
+	if got[0].FileName != "report2.csv" || got[1].FileName != "Report.csv" {
+		t.Fatalf("order = %q, %q (want newest first)", got[0].FileName, got[1].FileName)
+	}
+
+	got, err = s.QueryHistory(HistoryFilter{Statuses: []Status{StatusFailed}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Status != StatusFailed {
+		t.Fatalf("status filter = %+v", got)
+	}
+
+	since := base.Add(-130 * time.Minute)
+	got, err = s.QueryHistory(HistoryFilter{Since: &since})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("since filter = %d, want 2", len(got))
+	}
+
+	got, err = s.QueryHistory(HistoryFilter{Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].FileName != "other.txt" {
+		t.Fatalf("limit = %+v", got)
+	}
+
+	got, err = s.QueryHistory(HistoryFilter{FileContains: "100%_x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("LIKE metacharacters should be escaped, got %+v", got)
+	}
+}
+
+func TestAggregateStats(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	s, err := Load(filepath.Join(testutil.TempDir(t), "s.db"), loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	day1 := time.Date(2026, 12, 16, 10, 0, 0, 0, loc)
+	day2 := time.Date(2026, 12, 17, 10, 0, 0, 0, loc)
+	records := []ReportItem{
+		{Path: "a", FileName: "a", Size: 100, Status: StatusOK, StartedAt: day1, FinishedAt: day1},
+		{Path: "b", FileName: "b", Size: 200, Status: StatusOverwritten, StartedAt: day1, FinishedAt: day1.Add(time.Minute)},
+		{Path: "c", FileName: "c", Size: 50, Status: StatusFailed, StartedAt: day1, FinishedAt: day1.Add(2 * time.Minute)},
+		{Path: "d", FileName: "d", Size: 400, Status: StatusSkippedExists, StartedAt: day1, FinishedAt: day1.Add(3 * time.Minute)},
+		{Path: "e", FileName: "e", Size: 300, Status: StatusOK, StartedAt: day2, FinishedAt: day2},
+	}
+	for _, it := range records {
+		if err := s.RecordResult(it, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	since := time.Date(2026, 12, 16, 0, 0, 0, 0, loc)
+	until := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	result, err := s.AggregateStats(since, until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Totals.Files != 5 || result.Totals.OK != 3 || result.Totals.Failed != 1 || result.Totals.Skipped != 1 {
+		t.Fatalf("totals = %+v", result.Totals)
+	}
+	if result.Totals.Bytes != 600 {
+		t.Fatalf("transferred bytes = %d, want 600 (ok+overwritten only)", result.Totals.Bytes)
+	}
+	if len(result.Days) != 2 {
+		t.Fatalf("days = %d, want 2", len(result.Days))
+	}
+	if result.Days[0].Bytes != 300 || result.Days[1].Bytes != 300 {
+		t.Fatalf("day bytes = %d/%d", result.Days[0].Bytes, result.Days[1].Bytes)
+	}
+	if result.WindowDays != 2 || result.AverageBytes != 300 {
+		t.Fatalf("window/average = %d/%d", result.WindowDays, result.AverageBytes)
+	}
+	if result.Peak == nil || !result.Peak.Date.Equal(time.Date(2026, 12, 16, 0, 0, 0, 0, loc)) {
+		t.Fatalf("peak = %+v", result.Peak)
+	}
+}
+
+func TestOpenReadOnlyMissingDoesNotCreate(t *testing.T) {
+	path := filepath.Join(testutil.TempDir(t), "missing.db")
+	if _, err := OpenReadOnly(path, time.UTC); err == nil {
+		t.Fatal("expected an error for a missing database")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("read-only open must not create the database, err=%v", err)
+	}
+}
+
+func TestOpenReadOnlyQueries(t *testing.T) {
+	loc := time.UTC
+	path := filepath.Join(testutil.TempDir(t), "s.db")
+	s, err := Load(path, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().In(loc)
+	if err := s.RecordResult(ReportItem{
+		Path: "/in/a.txt", FileName: "a.txt", Size: 7, Status: StatusOK,
+		StartedAt: now, FinishedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := OpenReadOnly(path, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	items, err := ro.QueryHistory(HistoryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].FileName != "a.txt" {
+		t.Fatalf("read-only query = %+v", items)
+	}
+}

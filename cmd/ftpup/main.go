@@ -48,6 +48,12 @@ func realMain(args []string) int {
 		return cmdUninstall(args[1:])
 	case "validate", "check":
 		return cmdValidate(args[1:])
+	case "notify":
+		return cmdNotify(args[1:])
+	case "history":
+		return cmdHistory(args[1:], os.Stdout)
+	case "stats":
+		return cmdStats(args[1:], os.Stdout)
 	case "version":
 		fmt.Printf("ftpup %s (commit %s, built %s)\n", version, commit, buildTime)
 		return exitOK
@@ -69,6 +75,10 @@ Usage:
   ftpup install   [-config path] [-account user]   install Windows service
   ftpup uninstall                   remove Windows service
   ftpup validate  [-config path] [-env]   validate config and watch directories
+  ftpup notify    [-config path]           run the desktop notification agent (Windows/Linux)
+  ftpup notify install|uninstall           register/remove the agent's login autostart
+  ftpup history   [-config path] [-db path] [-file text] [-days N] [-status s] [-limit N] [-json|-csv]
+  ftpup stats     [-config path] [-db path] [-days N] [-since t] [-until t] [-json|-csv]
   ftpup version                     print version
 
 When -config is omitted, ftpup looks for ftpup.toml in the current directory,

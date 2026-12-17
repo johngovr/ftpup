@@ -38,6 +38,7 @@ type Config struct {
 	Delete  Delete  `toml:"delete"`
 	Report  Report  `toml:"report"`
 	History History `toml:"history"`
+	Notify  Notify  `toml:"notify"`
 	SMTP    SMTP    `toml:"smtp"`
 
 	// Dir is the directory containing the config file. Relative paths are
@@ -181,6 +182,33 @@ type History struct {
 	RetentionDays int `toml:"retention_days"`
 }
 
+// Notify configures the desktop notifications produced by the daemon and
+// shown by the notify agent.
+type Notify struct {
+	// Enabled turns notification event emission off. It has no effect on
+	// platforms without desktop notification support.
+	Enabled bool `toml:"enabled"`
+	// Events lists the event kinds to emit: "file", "batch".
+	Events []string `toml:"events"`
+	// IncludeSkipped also notifies skipped_same / skipped_exists results.
+	IncludeSkipped bool `toml:"include_skipped"`
+	// MinInterval collapses file notifications created within this window.
+	MinInterval Duration `toml:"min_interval"`
+}
+
+// WantsEvent reports whether the given notification kind is enabled.
+func (n Notify) WantsEvent(kind string) bool {
+	if !n.Enabled {
+		return false
+	}
+	for _, e := range n.Events {
+		if e == kind {
+			return true
+		}
+	}
+	return false
+}
+
 type SMTP struct {
 	Host          string   `toml:"host"`
 	Port          int      `toml:"port"`
@@ -257,6 +285,11 @@ func Defaults() *Config {
 		},
 		History: History{
 			RetentionDays: 0,
+		},
+		Notify: Notify{
+			Enabled:     true,
+			Events:      []string{"file", "batch"},
+			MinInterval: Duration(5 * time.Second),
 		},
 		SMTP: SMTP{
 			Port:          587,
@@ -350,6 +383,19 @@ func (c *Config) normalize() error {
 		}
 		c.Watch.IncludeExtensions = exts
 	}
+
+	// Normalize notify.events: lowercase, drop empty entries, dedupe.
+	events := make([]string, 0, len(c.Notify.Events))
+	seenEvent := make(map[string]bool, len(c.Notify.Events))
+	for _, e := range c.Notify.Events {
+		e = strings.ToLower(strings.TrimSpace(e))
+		if e == "" || seenEvent[e] {
+			continue
+		}
+		seenEvent[e] = true
+		events = append(events, e)
+	}
+	c.Notify.Events = events
 
 	c.failedDirExplicit = strings.TrimSpace(c.Remote.FailedDir) != ""
 	if c.failedDirExplicit {
@@ -532,6 +578,14 @@ func (c *Config) validate() error {
 	}
 	if c.History.RetentionDays < 0 {
 		return fmt.Errorf("history.retention_days must be >= 0")
+	}
+	for _, e := range c.Notify.Events {
+		if e != "file" && e != "batch" {
+			return fmt.Errorf("notify.events: invalid %q (file|batch)", e)
+		}
+	}
+	if c.Notify.MinInterval.D() <= 0 {
+		return fmt.Errorf("notify.min_interval must be > 0")
 	}
 
 	switch c.General.LogLevel {

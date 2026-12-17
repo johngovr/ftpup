@@ -297,3 +297,55 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Fatalf("example remote port = %d", cfg.Remote.Port)
 	}
 }
+
+func TestNotifyConfig(t *testing.T) {
+	watch := testutil.TempDir(t)
+	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(watch))
+
+	cfg, err := Load(writeConfig(t, base))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Notify.Enabled {
+		t.Fatal("notify.enabled defaults to true")
+	}
+	if len(cfg.Notify.Events) != 2 || cfg.Notify.Events[0] != "file" || cfg.Notify.Events[1] != "batch" {
+		t.Fatalf("notify.events defaults = %v", cfg.Notify.Events)
+	}
+	if cfg.Notify.IncludeSkipped {
+		t.Fatal("notify.include_skipped defaults to false")
+	}
+	if cfg.Notify.MinInterval.D() != 5*time.Second {
+		t.Fatalf("notify.min_interval default = %v", cfg.Notify.MinInterval.D())
+	}
+	if !cfg.Notify.WantsEvent("file") || !cfg.Notify.WantsEvent("batch") || cfg.Notify.WantsEvent("other") {
+		t.Fatalf("WantsEvent mismatch for defaults")
+	}
+
+	body := base + "\n[notify]\nevents = [\"Batch\", \"file\", \"file\", \"\"]\ninclude_skipped = true\nmin_interval = \"2s\"\n"
+	cfg, err = Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load notify overrides: %v", err)
+	}
+	if len(cfg.Notify.Events) != 2 || cfg.Notify.Events[0] != "batch" || cfg.Notify.Events[1] != "file" {
+		t.Fatalf("normalized events = %v", cfg.Notify.Events)
+	}
+	if !cfg.Notify.IncludeSkipped || cfg.Notify.MinInterval.D() != 2*time.Second {
+		t.Fatalf("notify settings = %+v", cfg.Notify)
+	}
+
+	cfg, err = Load(writeConfig(t, base+"\n[notify]\nenabled = false\n"))
+	if err != nil {
+		t.Fatalf("Load disabled: %v", err)
+	}
+	if cfg.Notify.WantsEvent("file") || cfg.Notify.WantsEvent("batch") {
+		t.Fatal("disabled notify must not want events")
+	}
+
+	if _, err := Load(writeConfig(t, base+"\n[notify]\nevents = [\"other\"]\n")); err == nil {
+		t.Fatal("expected invalid notify.events error")
+	}
+	if _, err := Load(writeConfig(t, base+"\n[notify]\nmin_interval = \"0s\"\n")); err == nil {
+		t.Fatal("expected invalid notify.min_interval error")
+	}
+}

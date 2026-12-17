@@ -7,7 +7,6 @@
 /dist/
 /out/
 /build/
-/deploy/
 *.exe
 *.dll
 
