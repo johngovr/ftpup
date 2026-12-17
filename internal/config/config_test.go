@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,8 +187,16 @@ func TestResolveSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if secrets.FTPPassword != "secret" {
-		t.Fatalf("password = %q", secrets.FTPPassword)
+	if secrets.FTPPassword.Reveal() != "secret" {
+		t.Fatalf("password = %q", secrets.FTPPassword.Reveal())
+	}
+	if got := fmt.Sprintf("%v", secrets); strings.Contains(got, "secret") {
+		t.Fatalf("secrets leaked when formatted: %v", got)
+	}
+	for _, s := range []string{"%s", "%q", "%+v", "%#v"} {
+		if got := fmt.Sprintf(s, secrets.FTPPassword); strings.Contains(got, "secret") {
+			t.Fatalf("secret leaked via verb %s: %s", s, got)
+		}
 	}
 	if cfg.RemoteURL() != "ftp://backup@example.com:21/" {
 		t.Fatalf("remote url = %s", cfg.RemoteURL())

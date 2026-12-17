@@ -305,7 +305,10 @@ sudo systemctl status ftpup
     是否指向右侧配置或显式传入 `-db`；历史查询只读，不会新建数据库。
   - `history` / `stats` 看不到旧记录：`history.retention_days > 0` 时已上报旧行会被清理，
     只保留保留期内的数据。
-- 密码不会写入配置文件、日志、邮件或进程参数；日志中出现的已注册口令会被替换为 `***`。
+- 密码不会写入配置文件、日志、邮件或进程参数。口令从环境变量读出后封装为
+  `config.Secret`，只有认证调用点的 `Reveal()` 能取到明文；任何日志/错误/报告
+  格式化（含 `%s`、`%v`、`%q`、JSON）都只会渲染 `***`。日志器本身不再改写正文，
+  因此路径、计数器等普通文本不会被误伤。
 
 ## 已知限制
 
@@ -362,7 +365,7 @@ Windows PowerShell 等价：`.\build.ps1 build|test|vet|dist`。Linux shell 等�
 | AC9/AC10/AC11 | `internal/mailer` 批次格式；`internal/app` 批次/状态恢复逻辑 |
 | AC12 | `internal/config` 缺失环境变量测试 |
 | AC15 | lumberjack 配置（10MB × 5） |
-| AC16 | 配置/日志/邮件不含口令；日志脱敏 |
+| AC16 | 配置/日志/邮件不含口令；`config.Secret` 全格式化动词与 JSON 均脱敏，日志正文原样保留 |
 
 手工项：
 

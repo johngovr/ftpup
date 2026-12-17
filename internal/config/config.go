@@ -220,13 +220,14 @@ type SMTP struct {
 	SubjectPrefix string   `toml:"subject_prefix"`
 }
 
-// Secrets holds values read from the environment. They are never written to
-// disk or logged.
+// Secrets holds values read from the environment. They are wrapped in Secret
+// so they cannot be written to disk, logged or embedded in an error message by
+// accident.
 type Secrets struct {
-	FTPPassword       string
-	SFTPPassword      string
-	SFTPKeyPassphrase string
-	SMTPPassword      string
+	FTPPassword       Secret
+	SFTPPassword      Secret
+	SFTPKeyPassphrase Secret
+	SMTPPassword      Secret
 }
 
 // Defaults returns a Config populated with the documented defaults.
@@ -634,7 +635,7 @@ func (c *Config) ResolveSecrets() (*Secrets, error) {
 		if !ok || v == "" {
 			return nil, missing(c.Remote.PasswordEnv, "FTP password")
 		}
-		s.FTPPassword = v
+		s.FTPPassword = NewSecret(v)
 	case "sftp":
 		if c.Remote.Auth == "password" {
 			name := c.Remote.PasswordEnv
@@ -645,11 +646,11 @@ func (c *Config) ResolveSecrets() (*Secrets, error) {
 			if !ok || v == "" {
 				return nil, missing(name, "SFTP password")
 			}
-			s.SFTPPassword = v
+			s.SFTPPassword = NewSecret(v)
 		} else {
 			// Passphrase is only required when the key is encrypted; the
 			// uploader validates that when it parses the key.
-			s.SFTPKeyPassphrase = os.Getenv(c.Remote.KeyPassphraseEnv)
+			s.SFTPKeyPassphrase = NewSecret(os.Getenv(c.Remote.KeyPassphraseEnv))
 		}
 	}
 
@@ -662,7 +663,7 @@ func (c *Config) ResolveSecrets() (*Secrets, error) {
 		if !ok || v == "" {
 			return nil, missing(name, "SMTP password")
 		}
-		s.SMTPPassword = v
+		s.SMTPPassword = NewSecret(v)
 	}
 	return s, nil
 }

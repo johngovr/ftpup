@@ -120,7 +120,6 @@ func cmdRun(args []string) int {
 		return exitInit
 	}
 	defer log.Close()
-	log.Redact(secrets.FTPPassword, secrets.SFTPPassword, secrets.SFTPKeyPassphrase, secrets.SMTPPassword)
 	log.Infof("ftpup %s starting (config %s, %s)", version, cfgPath, source)
 
 	roots, ignored, err := cfg.ResolveWatchRoots()
@@ -153,7 +152,7 @@ func cmdRun(args []string) int {
 	var mail app.Mailer
 	switch cfg.Report.Delivery {
 	case "email":
-		mail = mailer.New(cfg.SMTP, secrets.SMTPPassword)
+		mail = mailer.New(cfg.SMTP, secrets.SMTPPassword.Reveal())
 	default: // "log"
 		mail = mailer.NewLogMailer(log)
 	}

@@ -55,9 +55,9 @@ func NewFactory(cfg config.Remote, secrets *config.Secrets, log Logger) Factory 
 	return func() (Target, error) {
 		switch cfg.Protocol {
 		case "ftp", "ftps":
-			return newFTPTarget(cfg, secrets.FTPPassword, log), nil
+			return newFTPTarget(cfg, secrets.FTPPassword.Reveal(), log), nil
 		case "sftp":
-			return newSFTPTarget(cfg, secrets.SFTPPassword, secrets.SFTPKeyPassphrase, log)
+			return newSFTPTarget(cfg, secrets.SFTPPassword.Reveal(), secrets.SFTPKeyPassphrase.Reveal(), log)
 		default:
 			return nil, fmt.Errorf("unsupported protocol %q", cfg.Protocol)
 		}

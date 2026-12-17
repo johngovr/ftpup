@@ -5,7 +5,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 
@@ -36,14 +35,14 @@ func parseLevel(s string) Level {
 	}
 }
 
-// Logger is a small leveled logger backed by a rotating file. Secrets
-// registered with Redact are scrubbed from every line.
+// Logger is a small leveled logger backed by a rotating file. Credentials are
+// kept redacted by config.Secret rather than scrubbed here, so the logger never
+// rewrites the text it is handed.
 type Logger struct {
-	mu      sync.Mutex
-	level   Level
-	out     *log.Logger
-	closer  *lumberjack.Logger
-	secrets []string
+	mu     sync.Mutex
+	level  Level
+	out    *log.Logger
+	closer *lumberjack.Logger
 }
 
 // New builds a logger from config. The log directory is created if needed.
@@ -82,20 +81,6 @@ func NewForTest(level Level) *Logger {
 	return &Logger{level: level, out: log.New(os.Stderr, "", log.LstdFlags)}
 }
 
-// Redact registers a secret to be replaced in log output.
-func (l *Logger) Redact(secrets ...string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, s := range secrets {
-		if s == "" {
-			continue
-		}
-		l.secrets = append(l.secrets, s)
-	}
-	// Longest first so overlapping secrets are fully removed.
-	sort.Slice(l.secrets, func(i, j int) bool { return len(l.secrets[i]) > len(l.secrets[j]) })
-}
-
 func (l *Logger) write(level Level, tag, format string, args ...any) {
 	if level < l.level {
 		return
@@ -103,9 +88,6 @@ func (l *Logger) write(level Level, tag, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, s := range l.secrets {
-		msg = strings.ReplaceAll(msg, s, "***")
-	}
 	l.out.Printf("[%s] %s", tag, msg)
 }
 
