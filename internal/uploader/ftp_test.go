@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +90,40 @@ func TestFTPTargetUploadStatAndMkdir(t *testing.T) {
 		Size: 11, Atomic: true, StallTimeout: 5 * time.Second,
 	}); err != nil {
 		t.Fatalf("overwrite: %v", err)
+	}
+}
+
+func TestFTPUploadCompleteLoggedAtInfo(t *testing.T) {
+	remoteRoot := testutil.TempDir(t)
+	port, stop := startFTPServer(t, remoteRoot)
+	defer stop()
+
+	cfg := config.Defaults().Remote
+	cfg.Protocol = "ftp"
+	cfg.Host = "127.0.0.1"
+	cfg.Port = port
+	cfg.User = "user"
+	cfg.BasePath = "/"
+	cfg.ConnectTimeoutSeconds = 5
+
+	log := &recordingLogger{}
+	target := newFTPTarget(cfg, "pass", log)
+	defer target.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	local := filepath.Join(testutil.TempDir(t), "hello.txt")
+	if err := os.WriteFile(local, []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Upload(ctx, local, "/upload/hello.txt", UploadOptions{
+		Size: 11, Atomic: false, StallTimeout: 5 * time.Second,
+	}); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+
+	if out := log.infoText(); !strings.Contains(out, "upload complete local=") {
+		t.Fatalf("upload complete not logged at info: %q", out)
 	}
 }
 

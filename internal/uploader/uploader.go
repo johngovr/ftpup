@@ -47,6 +47,7 @@ type Factory func() (Target, error)
 // Logger is the subset of logging.Logger used by upload targets.
 type Logger interface {
 	Debugf(format string, args ...any)
+	Infof(format string, args ...any)
 	Warnf(format string, args ...any)
 }
 

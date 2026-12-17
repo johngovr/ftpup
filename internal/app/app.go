@@ -49,8 +49,11 @@ func (c realClock) Now() time.Time {
 }
 
 const (
-	deleteTick    = 10 * time.Second
-	idleTick      = 30 * time.Second
+	deleteTick = 10 * time.Second
+	// idleTick is the report idle-flush poll interval. It bounds how late an
+	// idle flush can fire and how often the "report idle wait" debug line
+	// repeats while a batch is pending.
+	idleTick      = 120 * time.Second
 	mailRetryTick = 5 * time.Second
 	historyTick   = 24 * time.Hour
 	maxMailTries  = 5

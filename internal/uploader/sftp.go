@@ -40,6 +40,12 @@ func (t *sftpTarget) debugf(format string, args ...any) {
 	}
 }
 
+func (t *sftpTarget) infof(format string, args ...any) {
+	if t.log != nil {
+		t.log.Infof(format, args...)
+	}
+}
+
 func (t *sftpTarget) addr() string {
 	return net.JoinHostPort(t.cfg.Host, fmt.Sprintf("%d", t.cfg.Port))
 }
@@ -239,7 +245,7 @@ func (t *sftpTarget) store(ctx context.Context, c *sftp.Client, localPath, remot
 	if secs := elapsed.Seconds(); secs > 0 {
 		rate = float64(pr.bytes()) / secs
 	}
-	t.debugf("upload complete local=%s remote=%s percent=%d bytes=%d elapsed=%s rate=%s",
+	t.infof("upload complete local=%s remote=%s percent=%d bytes=%d elapsed=%s rate=%s",
 		localPath, remotePath, percentOf(pr.bytes(), opts.Size), pr.bytes(), elapsed.Round(time.Millisecond), formatRate(rate))
 	return nil
 }

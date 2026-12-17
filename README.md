@@ -262,6 +262,8 @@ sudo systemctl status ftpup
    重试并将警告并入下一批报告。`delete.enabled = false` 时永不删除本地文件，启动时
    清空存量 `pending_delete` 行，防止旧调度残留。
 5. **批次**：待上报队列持久化；达到 `batch_size` 或空闲 `idle_flush` 或关闭时 flush。
+   空闲兜底每 120s 轮询一次，因此实际 flush 最多比 `idle_flush` 晚约 2 分钟。
+   单个文件传输完成会写一条 INFO 日志（`upload complete local=... remote=...`）。
    报告正文两种模式完全一致；`delivery = "email"` 时邮件发送失败按 1m/5m/15m 退避，
    最多 5 次，之后合并进后续批次（不丢数据）；`delivery = "log"` 时 CSV 附件不适用，
    仅输出正文。
@@ -291,6 +293,9 @@ sudo systemctl status ftpup
     `stability_seconds`；看日志中的 `scan` / `fsnotify` 输出。
   - 上传后本地未删除：文件在 `pending_delete` 中等待 `after_upload`；删除失败会在日志
     与下一批报告中提示。
+  - 日志反复出现 `report idle wait idle=... threshold=... pending=...`：待上报批次还没到
+    `idle_flush` 兜底阈值，守护每 120s 轮询一次并记录；这是正常等待而非错误。想更早出
+    批次就调小 `report.idle_flush`。
   - 日志出现 `preserve_relative_path=false: files under ... will be uploaded to ...`：
     监控根下存在子目录，而镜像子路径默认关闭，这些文件只会按文件名平铺到 `base_path`。
     需要保留本地层级时设 `remote.preserve_relative_path = true`（`validate` 也会给出

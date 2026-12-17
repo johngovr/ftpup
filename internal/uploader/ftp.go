@@ -71,6 +71,12 @@ func (t *ftpTarget) debugf(format string, args ...any) {
 	}
 }
 
+func (t *ftpTarget) infof(format string, args ...any) {
+	if t.log != nil {
+		t.log.Infof(format, args...)
+	}
+}
+
 func (t *ftpTarget) dataSecured() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -416,7 +422,7 @@ func (t *ftpTarget) store(ctx context.Context, c *ftp.ServerConn, localPath, rem
 	if secs := elapsed.Seconds(); secs > 0 {
 		rate = float64(pr.bytes()) / secs
 	}
-	t.debugf("upload complete local=%s remote=%s percent=%d bytes=%d elapsed=%s rate=%s",
+	t.infof("upload complete local=%s remote=%s percent=%d bytes=%d elapsed=%s rate=%s",
 		localPath, remotePath, percentOf(pr.bytes(), opts.Size), pr.bytes(), elapsed.Round(time.Millisecond), formatRate(rate))
 	return nil
 }

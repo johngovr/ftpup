@@ -162,9 +162,16 @@ func TestFTPTargetExplicitTLSUpload(t *testing.T) {
 type recordingLogger struct {
 	mu       sync.Mutex
 	warnings []string
+	infos    []string
 }
 
 func (l *recordingLogger) Debugf(format string, args ...any) {}
+
+func (l *recordingLogger) Infof(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.infos = append(l.infos, fmt.Sprintf(format, args...))
+}
 
 func (l *recordingLogger) Warnf(format string, args ...any) {
 	l.mu.Lock()
@@ -176,6 +183,12 @@ func (l *recordingLogger) text() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return strings.Join(l.warnings, "\n")
+}
+
+func (l *recordingLogger) infoText() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.infos, "\n")
 }
 
 func uploadTestFile(t *testing.T, cfg config.Remote, log Logger, remotePath string) {
