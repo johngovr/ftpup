@@ -43,7 +43,8 @@ verify_retries      = 0                         # size 校验失败后的额外�
 
 - 扫描遍历所有根；fsnotify 为每个根注册监听，轮询仍是事实来源。
 - 文件成为 eligible 需同时满足：size/mtime 稳定满 `stability_seconds`、mtime 年龄 ≥ `min_age_seconds`、扩展名命中白名单（若非空）、非零字节（若启用）、不命中忽略规则。
-- `preserve_relative_path` 与失败归档以“命中的根”为基准；文件不在任何根内时回退文件名。
+- `preserve_relative_path` 同时决定上传与失败归档的子目录层级：开启时都以命中的根为基准
+  保留相对子路径，关闭时都按文件名平铺；文件不在任何根内时回退文件名。
 - 上传后校验远程 size；`verify_retries > 0` 时按 0.5s 线性退避重试，仍不匹配则记为失败并按既有重试/失败目录流程处理。
 
 ## 验收

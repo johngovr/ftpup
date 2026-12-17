@@ -657,6 +657,17 @@ func (a *App) remotePath(local string) string {
 	return path.Join(a.cfg.Remote.BasePath, filepath.ToSlash(a.relativeToRoot(local)))
 }
 
+// archiveRelative returns the path a failed file keeps under failed_dir. It
+// mirrors the upload layout: the relative subpath is preserved only when
+// preserve_relative_path is on, otherwise the file is archived by name so the
+// archive matches where the upload would have landed.
+func (a *App) archiveRelative(local string) string {
+	if !a.cfg.Remote.PreserveRelativePath {
+		return filepath.Base(local)
+	}
+	return a.relativeToRoot(local)
+}
+
 // relativeToRoot returns local's path relative to the watch root that contains
 // it. When no root contains local, it falls back to the base name so callers
 // never produce escaping paths such as "../x".
@@ -678,7 +689,7 @@ func (a *App) relativeToRoot(local string) string {
 }
 
 func (a *App) moveToFailed(local string) (string, error) {
-	rel := a.relativeToRoot(local)
+	rel := a.archiveRelative(local)
 	dest := filepath.Join(a.cfg.Remote.FailedDir, rel)
 	a.log.Debugf("move to failed begin src=%s dest=%s", local, dest)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {

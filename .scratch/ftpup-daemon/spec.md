@@ -61,7 +61,7 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
 | D6 | 远程比对 size 必须相等，mtime 容差 ±2s；一致则跳过（不依赖 exist_policy） |
 | D7 | overwrite 采用临时名上传成功后 rename；不支持 rename 时退化为直接覆盖 |
 | D8 | 连接超时 15s；连续 60s 无进度判停滞并断连；重试 3 次，退避 5s/30s/2m |
-| D9 | 重试耗尽后将文件移入 failed 目录（兄弟目录），保留相对路径，同名加时间戳 |
+| D9 | 重试耗尽后将文件移入 failed 目录（兄弟目录），子目录层级与上传一致（由 `preserve_relative_path` 决定），同名加时间戳 |
 | D10 | 上传成功起算 5m 后删除本地文件；删除仅针对本地源文件 |
 | D11 | 批次 = 成功+失败条数达到 N（默认 50），或空闲 30m 兜底；关闭时 flush |
 | D12 | 状态与上传历史存入 SQLite；重启恢复待删除/待上报/批次号，历史永久保留（默认） |
@@ -113,7 +113,8 @@ SMTP 汇总上报结果。以常驻后台服务运行，内存占用尽可能低
 
 1. 单次失败按 `retry_backoff` 退避重试，最多 `retries` 次。
 2. 重试耗尽：把本地文件移动到 `failed_dir`（默认 `<watch>/../ftpup-failed`），
-   保留相对子路径；目标已存在同名文件则追加 `.YYYYMMDD-HHMMSS` 后缀。
+   子目录层级与上传一致（`preserve_relative_path` 决定，关闭时按文件名平铺）；
+   目标已存在同名文件则追加 `.YYYYMMDD-HHMMSS` 后缀。
 3. 移动成功 → 记录失败结果进入待上报队列；移动失败 → 日志 ERROR，
    文件留在原地下次重新走完整流程（防止丢文件）。
 4. 移入 failed dir 的文件不再被扫描。
@@ -302,7 +303,8 @@ CSV 列：`path,size,status,remote_path,started_at,finished_at,duration_ms,attem
 - AC4 `exist_policy=skip` 且远程同名不同 size，则跳过并计为 `skipped_exists`。
 - AC5 `exist_policy=overwrite` 且远程同名不同 size，则覆盖；过程中远程不出现半截文件。
 - AC6 服务端无响应，单次尝试在 60s 停滞阈值内被中止，随后按 5s/30s/2m 重试 3 次。
-- AC7 重试耗尽后文件出现在 `<watch>/../ftpup-failed/<相对路径>`，同名冲突带时间戳后缀。
+- AC7 重试耗尽后文件出现在 `<watch>/../ftpup-failed/` 下与上传相同的相对路径
+  （`preserve_relative_path=true` 时为相对子路径，否则为文件名），同名冲突带时间戳后缀。
 - AC8 上传成功后 5m（±30s）本地文件被删除；删除失败会重试并出现在下一封邮件警告中。
 - AC9 成功+失败累计 50 条后发出汇总邮件，含 CSV 附件且列名正确。
 - AC10 不足 50 条且 30m 无新上传，则发出兜底邮件。

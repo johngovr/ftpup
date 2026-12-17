@@ -141,7 +141,7 @@ Linux 服务同样没有会话总线，必须依赖桌面用户会话中的 `ftp
 | `remote.insecure_skip_verify` | `true` | TLS 证书校验策略；默认跳过（仅用于受控网络） |
 | `remote.base_path` | 必填 | 远程基路径 |
 | `remote.exist_policy` | `skip` | 远程同名不同内容时 `skip` / `overwrite` |
-| `remote.preserve_relative_path` | `false` | 保留本地相对子路径（相对命中的 watch 根） |
+| `remote.preserve_relative_path` | `false` | 保留本地相对子路径（相对命中的 watch 根）；上传与 `ftpup-failed` 归档一致，关闭时两者都按文件名平铺 |
 | `remote.atomic_upload` | `true` | 临时名上传后 rename；失败退化为直接覆盖 |
 | `remote.retries` / `retry_backoff` | `3` / `["5s","30s","2m"]` | 失败重试 |
 | `remote.concurrency` | `2` | 并发上传数，每个 worker 独立连接 |
@@ -255,8 +255,8 @@ sudo systemctl status ftpup
    失败会按 0.5s 线性退避重试若干次。操作遇到连接级错误（broken pipe/reset/EOF）时
    丢弃缓存连接、下次操作自动重连；原子上传的临时名固定为 `<远端名>.ftpup-tmp`，
    上传前先尽力删除同名残留，避免中断运行留下孤儿临时文件。
-3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，保留相对路径，
-   同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
+3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，子目录层级与上传
+   一致（`preserve_relative_path` 决定，关闭时按文件名平铺），同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
 4. **删除**：`delete.enabled = true`（默认）时，上传成功类结果（ok/skipped/overwritten）
    写入 `pending_delete`，到 `after_upload` 后删除本地文件；失败按 `retry_interval`
    重试并将警告并入下一批报告。`delete.enabled = false` 时永不删除本地文件，启动时

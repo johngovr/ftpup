@@ -15,7 +15,7 @@ accepted (the `watch.dir` / `watch.dirs` mutual-exclusion decision is superseded
 
 ## Decision
 
-1. **多监控目录**：新增 `watch.dirs []string`，与 `watch.dir` 二选一（同时设置直接报错）。`config.Load` 归一化为 `Watch.Dirs`，`Watch.Roots()` 作为唯一读取入口；`Dir` 保留为单根简写并镜像为 `Dirs[0]`。scanner 遍历每个根；`app.relativeToRoot` 按命中的根计算相对路径，未命中任何根时回退到文件名，避免产生 `../` 越界路径。`preserve_relative_path`、`failed_dir` 归档均基于命中的根。
+1. **多监控目录**：新增 `watch.dirs []string`，与 `watch.dir` 二选一（同时设置直接报错）。`config.Load` 归一化为 `Watch.Dirs`，`Watch.Roots()` 作为唯一读取入口；`Dir` 保留为单根简写并镜像为 `Dirs[0]`。scanner 遍历每个根；`app.relativeToRoot` 按命中的根计算相对路径，未命中任何根时回退到文件名，避免产生 `../` 越界路径。`preserve_relative_path` 同时决定上传路径与 `failed_dir` 归档是否保留相对子路径，两者都基于命中的根，关闭时都按文件名平铺。
 
 2. **文件类型过滤**：新增 `watch.include_extensions []string`，归一化为小写、带前导点、去重；空列表表示不过滤。scanner 在 regular/非零字节检查之后按 `filepath.Ext` 过滤。仅做扩展名匹配，不解析 MIME。
 

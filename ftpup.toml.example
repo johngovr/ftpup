@@ -47,7 +47,7 @@ retries                 = 3
 retry_backoff           = ["5s", "30s", "2m"]
 concurrency             = 2
 verify_retries          = 0              # extra stat retries after upload when the size mismatches
-failed_dir              = ""             # empty = <watch dir>/../ftpup-failed
+failed_dir              = ""             # empty = <watch dir>/../ftpup-failed (layout follows preserve_relative_path)
 
 [delete]
 enabled         = true   # false = 上传成功后保留本地文件

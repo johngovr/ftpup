@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,7 +238,9 @@ func TestRetriesExhaustedMovesToFailedDir(t *testing.T) {
 	writeFile(t, local, "hello")
 
 	// Pre-create a conflicting destination so a timestamp suffix is added.
-	existing := filepath.Join(failed, "sub", "a.txt")
+	// preserve_relative_path defaults to false, so the archive flattens just
+	// like the upload would.
+	existing := filepath.Join(failed, "a.txt")
 	writeFile(t, existing, "old")
 
 	target, _ := fs.Factory()()
@@ -251,7 +254,7 @@ func TestRetriesExhaustedMovesToFailedDir(t *testing.T) {
 	if _, err := os.Stat(local); !os.IsNotExist(err) {
 		t.Fatalf("local file should be moved away, err=%v", err)
 	}
-	matches, _ := filepath.Glob(filepath.Join(failed, "sub", "a.*.txt"))
+	matches, _ := filepath.Glob(filepath.Join(failed, "a.*.txt"))
 	if len(matches) != 1 {
 		t.Fatalf("expected timestamped failed file, got %v", matches)
 	}
@@ -269,6 +272,42 @@ func TestRetriesExhaustedMovesToFailedDir(t *testing.T) {
 	}
 	if len(deletes) != 0 {
 		t.Fatalf("failed upload must not schedule delete")
+	}
+}
+
+// TestFailedDirMatchesUploadPath locks the archive and the upload together:
+// the failed-directory copy lands at the same relative path the upload would
+// have used, for both settings of preserve_relative_path.
+func TestFailedDirMatchesUploadPath(t *testing.T) {
+	for _, preserve := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preserve=%t", preserve), func(t *testing.T) {
+			dir := testutil.TempDir(t)
+			watch := filepath.Join(dir, "update")
+			failed := filepath.Join(dir, "ftpup-failed")
+			cfg := testConfig(t, watch, failed)
+			cfg.Remote.BasePath = "tobearch"
+			cfg.Remote.PreserveRelativePath = preserve
+			fs := uploader.NewFakeFS()
+			fs.UploadHook = func(_, _ string) error { return errors.New("boom") }
+			a, _, _ := newTestApp(t, cfg, fs)
+
+			local := filepath.Join(watch, "tsub1", "a.mp3")
+			writeFile(t, local, "hello")
+			target, _ := fs.Factory()()
+
+			r := a.process(context.Background(), target, local)
+			if r.item.Status != state.StatusFailed {
+				t.Fatalf("status = %s (%+v)", r.item.Status, r)
+			}
+			relRemote := strings.TrimPrefix(r.item.RemotePath, cfg.Remote.BasePath+"/")
+			dest := filepath.Join(failed, filepath.FromSlash(relRemote))
+			if _, err := os.Stat(dest); err != nil {
+				t.Fatalf("failed archive %s missing: %v", dest, err)
+			}
+			if _, err := os.Stat(local); !os.IsNotExist(err) {
+				t.Fatalf("local file should be moved away, err=%v", err)
+			}
+		})
 	}
 }
 
