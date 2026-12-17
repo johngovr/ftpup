@@ -38,7 +38,7 @@ passive                 = true
 tls                     = "explicit"     # explicit|implicit (ftps only); explicit-if-available (ftp only: use explicit TLS when the server supports it, else plaintext)
 insecure_skip_verify    = true
 exist_policy            = "skip"         # skip|overwrite
-preserve_relative_path  = false
+preserve_relative_path  = false          # true = 保留本地子目录（base_path/<rel>/<file>）；false = 平铺到 base_path/<file>
 atomic_upload           = true
 mtime_tolerance_seconds = 2
 connect_timeout_seconds = 15

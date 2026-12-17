@@ -137,6 +137,9 @@ func cmdRun(args []string) int {
 	for _, root := range roots {
 		log.Infof("watching %s -> %s", root, cfg.RemoteURL())
 	}
+	if hint := cfg.FlattenHint(roots); hint != "" {
+		log.Warnf("%s", hint)
+	}
 
 	store, err := state.Load(cfg.General.StateDB, cfg.General.Location)
 	if err != nil {
@@ -202,6 +205,9 @@ func cmdValidate(args []string) int {
 	}
 	for _, it := range ignored {
 		fmt.Printf("  ignored: %q (%s)\n", it.Value, it.Reason)
+	}
+	if hint := cfg.FlattenHint(roots); hint != "" {
+		fmt.Printf("warning: %s\n", hint)
 	}
 	fmt.Printf("remote: %s\n", cfg.RemoteURL())
 	if cfg.Remote.OpportunisticTLS() {

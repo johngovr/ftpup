@@ -100,3 +100,53 @@ func rootKey(abs string) string {
 	}
 	return abs
 }
+
+// FlattenHint reports a configuration that drops local subdirectories on
+// upload: preserve_relative_path is off while recursive scanning descends into
+// at least one subdirectory, so those files land next to base_path by name
+// alone. It returns "" when the hint does not apply. The layout is opt-in, so
+// this is advisory only.
+func (c *Config) FlattenHint(roots []string) string {
+	if c.Remote.PreserveRelativePath || !c.Watch.Recursive {
+		return ""
+	}
+	for _, root := range roots {
+		sub, ok := firstSubdir(root, c.Remote.FailedDir)
+		if !ok {
+			continue
+		}
+		return fmt.Sprintf(
+			"remote.preserve_relative_path=false: files under %s will be uploaded to %s/<file> without their subdirectory; set remote.preserve_relative_path=true to keep the local layout",
+			sub, strings.TrimRight(c.Remote.BasePath, "/"))
+	}
+	return ""
+}
+
+// firstSubdir returns the first subdirectory of root the scanner would descend
+// into; hidden directories and the failed-dir subtree are skipped because the
+// scanner ignores them too.
+func firstSubdir(root, failedDir string) (string, bool) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return "", false
+	}
+	failedAbs, failedErr := filepath.Abs(failedDir)
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		full := filepath.Join(root, e.Name())
+		if failedErr == nil && sameDir(failedAbs, full) {
+			continue
+		}
+		return full, true
+	}
+	return "", false
+}
+
+func sameDir(a, b string) bool {
+	if filepath.Separator == '\\' {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}

@@ -291,6 +291,10 @@ sudo systemctl status ftpup
     `stability_seconds`；看日志中的 `scan` / `fsnotify` 输出。
   - 上传后本地未删除：文件在 `pending_delete` 中等待 `after_upload`；删除失败会在日志
     与下一批报告中提示。
+  - 日志出现 `preserve_relative_path=false: files under ... will be uploaded to ...`：
+    监控根下存在子目录，而镜像子路径默认关闭，这些文件只会按文件名平铺到 `base_path`。
+    需要保留本地层级时设 `remote.preserve_relative_path = true`（`validate` 也会给出
+    同一提示，但退出码仍为 0）。
   - 文件移到 `failed_dir`：查看批次报告或日志中的错误；修复后把文件移回 watch dir 即可。
   - 桌面没有弹通知：确认 `notify.enabled = true`、用户会话里 `ftpup notify` 正在运行
     （Windows `notify install` 只写自启动键，不会立即启动；Linux 会 enable --now），

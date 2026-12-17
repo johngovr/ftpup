@@ -448,6 +448,44 @@ func TestHandleResultOnlyDeletesVerifiedUploads(t *testing.T) {
 	}
 }
 
+func TestRemotePathFlattensSubdirByDefault(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "update")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Remote.BasePath = "tobearch"
+	a, _, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+
+	local := filepath.Join(watch, "tsub1", "a.mp3")
+	if got := a.remotePath(local); got != "tobearch/a.mp3" {
+		t.Fatalf("remote path = %s, want flattened tobearch/a.mp3", got)
+	}
+}
+
+func TestProcessMirrorsSubdirWhenPreserveEnabled(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "update")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Remote.BasePath = "tobearch"
+	cfg.Remote.PreserveRelativePath = true
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+
+	local := filepath.Join(watch, "tsub1", "a.mp3")
+	writeFile(t, local, "hello")
+	target, _ := fs.Factory()()
+
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusOK {
+		t.Fatalf("status = %s error = %q", r.item.Status, r.item.Error)
+	}
+	if r.item.RemotePath != "tobearch/tsub1/a.mp3" {
+		t.Fatalf("remote path = %s", r.item.RemotePath)
+	}
+	if _, ok := fs.Get("tobearch/tsub1/a.mp3"); !ok {
+		t.Fatalf("uploaded files = %v", fs.Files)
+	}
+}
+
 func TestRemotePathMultiRoot(t *testing.T) {
 	dir := testutil.TempDir(t)
 	r1 := filepath.Join(dir, "inbox1")

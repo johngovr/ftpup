@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -40,6 +41,34 @@ func TestValidateCommandOK(t *testing.T) {
 
 	if code := realMain([]string{"validate", "-config", cfgPath}); code != exitOK {
 		t.Fatalf("validate exit = %d, want %d", code, exitOK)
+	}
+}
+
+func TestValidateCommandFlattenHint(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "update")
+	if err := os.MkdirAll(filepath.Join(watch, "tsub1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeValidateConfig(t, dir, watch)
+
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+
+	code := realMain([]string{"validate", "-config", cfgPath})
+	w.Close()
+	out, _ := io.ReadAll(r)
+
+	if code != exitOK {
+		t.Fatalf("validate exit = %d, want %d", code, exitOK)
+	}
+	if !strings.Contains(string(out), "preserve_relative_path=false") {
+		t.Fatalf("validate output missing flatten hint: %q", string(out))
 	}
 }
 
