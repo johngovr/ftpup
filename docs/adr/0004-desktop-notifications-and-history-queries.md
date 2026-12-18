@@ -3,7 +3,9 @@
 ## Status
 
 accepted（其中 Considered Options 的「常驻托盘 GUI 或第三方 toast 库」一项已被
-[ADR-0005](./0005-desktop-panel-and-control-channel.md) 取代；其余决策仍然有效）
+[ADR-0005](./0005-desktop-panel-and-control-channel.md) 取代；其余决策仍然有效。
+本文中的 `ftpup notify` 子命令与 `ftpup-notify.service` 单元也已随 ADR-0005 更名为
+`ftpup agent` 与 `ftpup-agent.service`，下文保留原名以记录当时决策。）
 
 ## Context
 

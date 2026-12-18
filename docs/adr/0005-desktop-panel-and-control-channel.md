@@ -23,8 +23,10 @@ accepted
    零改动。安全：随机 token + `Host`/`Origin` 校验；控制端点要求 `POST` + 同源 + token。
 3. **本地控制通道**：daemon 侧本地 IPC（Linux unix socket `0600` / Windows 命名管道限当前
    用户，`go-winio` 设置 SDDL），换行分隔 JSON，支持功能级控制
-   `pause` / `resume` / `retry-now` / `flush-now` / `status`。`pause` = 仅停新任务、放行在途。
-   IPC 由操作系统按用户隔离，不加应用层 token。
+   `pause` / `resume` / `retry-now` / `flush-now` / `status`；响应固定为
+   `{"ok","message","data"}`，`data` 始终是对象（无载荷时为空对象）。`pause` = 仅停新
+   任务、放行在途。IPC 由操作系统按用户隔离，不加应用层 token。daemon 仅在
+   `[control].enabled = true` 时挂监听，随 `ctx` 优雅关闭。
 4. **进程级启停**：Windows `windows/svc/mgr`、Linux `systemctl`；无权限时面板置灰并说明原因。
 5. **托盘**：`github.com/gogpu/systray`（契约上零 cgo）；Windows 必交，Linux best-effort
    （无托盘宿主时优雅降级）。

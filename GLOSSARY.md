@@ -30,7 +30,7 @@ ftpup 领域术语（与 spec 第 3 节同步）。
 | stall timeout | 单次尝试连续 `stall_timeout_seconds` 无进度即判定停滞并断连。 |
 | opportunistic TLS / explicit-if-available | `protocol=ftp` 时的尽力加密模式：优先显式 `AUTH TLS`，仅当服务器以 5xx 拒绝时回退明文；`ftps` 不属于此模式，仍强制加密。 |
 | 缓存连接失效 | FTP 操作遇到连接级错误（broken pipe/reset/EOF）时丢弃缓存的控制连接，下一次操作自动重连，避免在死连接上反复失败。 |
-| notification event / 通知事件 | daemon 产生的待显示通知记录，分单文件完成（file）与批次汇总（batch）两类；持久化后由通知代理显示。 |
+| notification event / 通知事件 | daemon 产生的待显示通知记录，分单文件完成（file）与批次汇总（batch）两类；持久化后由桌面代理（`ftpup agent`）显示。 |
 | desktop agent / 桌面代理 | 运行在交互用户会话中的常驻进程（`ftpup agent`），承载桌面通知显示、Web 面板、系统托盘与控制客户端；取代并扩展原 notify agent。服务模式位于 session 0 / 无会话总线，daemon 自身不能显示 UI。 |
 | transferred bytes / 传输量 | 统计口径：状态为 `ok` 或 `overwritten` 的记录 `size` 之和；`skipped_*` 与 `failed` 不计入。 |
 | stats window / 统计窗口 | `ftpup stats` 的统计范围；`-days N` 表示含今天在内的 N 个自然日，按配置时区切分。 |

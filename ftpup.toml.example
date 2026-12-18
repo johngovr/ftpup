@@ -64,6 +64,7 @@ delivery           = "log" # log|email：批次汇总写入日志或发送邮件
 [history]
 retention_days = 0                       # 0 = keep reported history forever
 
+# [notify] 段名保留不变（子命令 notify 已更名为 agent；字段确实只关乎通知）。
 [notify]
 enabled         = true                   # Windows/Linux 有显示效果；其他平台静默
 events          = ["file", "batch"]      # file|batch：单文件完成 / 批次发送成功
@@ -71,13 +72,13 @@ include_skipped = false                  # skipped_same / skipped_exists 是否�
 min_interval    = "5s"                   # 窗口内的单文件通知合并为一条汇总
 
 [ui]
-enabled      = true            # 桌面代理是否启用面板与系统托盘
-listen       = "127.0.0.1:0"   # 面板监听地址；必须回环，0 = 随机端口
-open_browser = true            # 启动代理时自动在浏览器打开面板
-tray         = true            # 系统托盘图标；无托盘宿主时自动降级
+enabled      = true            # 桌面代理是否提供面板与系统托盘；false = 仅显示通知
+listen       = "127.0.0.1:0"   # 面板监听地址；必须为回环，0 = 随机端口（非回环报错）
+open_browser = true            # 启动代理时自动在默认浏览器打开面板
+tray         = true            # 系统托盘图标；Windows 必交，Linux 无托盘宿主时自动降级
 
 [control]
-enabled = true                 # daemon 本地控制通道（暂停/恢复/立即重试/立即上报）；false = 面板控制按钮置灰
+enabled = true                 # daemon 本地控制通道（pause/resume/retry-now/flush-now/status）；false = 面板控制按钮置灰
 
 # 仅 report.delivery = "email" 时需要；delivery = "log" 时可整段删除。
 [smtp]
