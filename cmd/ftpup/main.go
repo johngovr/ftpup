@@ -77,7 +77,7 @@ Usage:
   ftpup install   [-config path] [-account user]   install Windows service
   ftpup uninstall                   remove Windows service
   ftpup validate  [-config path] [-env]   validate config and watch directories
-  ftpup agent     [-config path]           run the desktop agent (notifications + panel)
+  ftpup agent     [-config path]           run the desktop agent (notifications + panel + tray)
   ftpup agent install|uninstall            register/remove the agent's login autostart
   ftpup panel     [-config path]           open the desktop panel in a browser
   ftpup history   [-config path] [-db path] [-file text] [-days N] [-status s] [-limit N] [-json|-csv]

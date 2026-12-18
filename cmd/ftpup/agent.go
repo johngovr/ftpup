@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/johngovr/ftpup/internal/agent"
@@ -102,15 +103,19 @@ func cmdAgent(args []string) int {
 	}
 
 	a, err := agent.New(agent.Options{
-		Store:       pollStore,
-		Query:       queryStore,
-		Display:     notify.NewDisplayer(),
-		Log:         log,
-		MinInterval: cfg.Notify.MinInterval.D(),
-		Listen:      web.DefaultListen,
-		Token:       token,
-		Version:     version,
-		Location:    cfg.General.Location,
+		Store:             pollStore,
+		Query:             queryStore,
+		Display:           notify.NewDisplayer(),
+		Log:               log,
+		MinInterval:       cfg.Notify.MinInterval.D(),
+		Listen:            cfg.UI.Listen,
+		Token:             token,
+		Version:           version,
+		Location:          cfg.General.Location,
+		NotificationsOnly: !cfg.UI.Enabled,
+		Tray:              cfg.UI.Enabled && cfg.UI.Tray,
+		AutoOpen:          cfg.UI.Enabled && cfg.UI.OpenBrowser,
+		LogDir:            filepath.Dir(cfg.General.LogFile),
 	})
 	if err != nil {
 		log.Errorf("start agent: %v", err)

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/BurntSushi/toml"
 )
+
+// DefaultUIListen binds an ephemeral loopback port for the desktop panel.
+const DefaultUIListen = "127.0.0.1:0"
 
 // Duration is a TOML-friendly duration (e.g. "5m").
 type Duration time.Duration
@@ -39,6 +43,7 @@ type Config struct {
 	Report  Report  `toml:"report"`
 	History History `toml:"history"`
 	Notify  Notify  `toml:"notify"`
+	UI      UI      `toml:"ui"`
 	SMTP    SMTP    `toml:"smtp"`
 
 	// Dir is the directory containing the config file. Relative paths are
@@ -209,6 +214,21 @@ func (n Notify) WantsEvent(kind string) bool {
 	return false
 }
 
+// UI configures the desktop agent's panel and system tray.
+type UI struct {
+	// Enabled turns the panel and tray off. It has no effect on notification
+	// delivery, which notify.enabled governs.
+	Enabled bool `toml:"enabled"`
+	// Listen is the panel's bind address. It must be loopback; an ephemeral
+	// port (":0") is chosen by the OS.
+	Listen string `toml:"listen"`
+	// OpenBrowser opens the panel in the default browser when the agent starts.
+	OpenBrowser bool `toml:"open_browser"`
+	// Tray shows a system tray icon with a menu. Without a tray host the agent
+	// degrades to panel-only.
+	Tray bool `toml:"tray"`
+}
+
 type SMTP struct {
 	Host          string   `toml:"host"`
 	Port          int      `toml:"port"`
@@ -291,6 +311,12 @@ func Defaults() *Config {
 			Enabled:     true,
 			Events:      []string{"file", "batch"},
 			MinInterval: Duration(5 * time.Second),
+		},
+		UI: UI{
+			Enabled:     true,
+			Listen:      DefaultUIListen,
+			OpenBrowser: true,
+			Tray:        true,
 		},
 		SMTP: SMTP{
 			Port:          587,
@@ -397,6 +423,12 @@ func (c *Config) normalize() error {
 		events = append(events, e)
 	}
 	c.Notify.Events = events
+
+	if listen := strings.TrimSpace(c.UI.Listen); listen != "" {
+		c.UI.Listen = listen
+	} else {
+		c.UI.Listen = DefaultUIListen
+	}
 
 	c.failedDirExplicit = strings.TrimSpace(c.Remote.FailedDir) != ""
 	if c.failedDirExplicit {
@@ -588,6 +620,9 @@ func (c *Config) validate() error {
 	if c.Notify.MinInterval.D() <= 0 {
 		return fmt.Errorf("notify.min_interval must be > 0")
 	}
+	if err := validateUIListen(c.UI.Listen); err != nil {
+		return err
+	}
 
 	switch c.General.LogLevel {
 	case "debug", "info", "warn", "error":
@@ -619,6 +654,22 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// validateUIListen rejects panel bind addresses that are not loopback. The
+// panel must never be reachable from the network.
+func validateUIListen(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("ui.listen: invalid address %q: %w", addr, err)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("ui.listen: %q must bind to the loopback interface", addr)
 }
 
 // ResolveSecrets reads required passwords from the environment. Any missing

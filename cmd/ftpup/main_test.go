@@ -432,3 +432,39 @@ func TestNotifyCommandRemoved(t *testing.T) {
 		t.Fatalf("removed notify command exit = %d, want %d", code, exitConfig)
 	}
 }
+
+func TestUIConfigExitCodes(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("the desktop agent is unsupported on this platform")
+	}
+	_, cfgPath := writeHistoryConfig(t, filepath.Join(testutil.TempDir(t), "state.db"))
+	base, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(extra string) {
+		t.Helper()
+		if err := os.WriteFile(cfgPath, append(append([]byte(nil), base...), []byte(extra)...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A non-loopback panel address is an illegal value: exit code 2.
+	write("\n[ui]\nlisten = \"0.0.0.0:0\"\n")
+	if code := realMain([]string{"validate", "-config", cfgPath}); code != exitConfig {
+		t.Fatalf("non-loopback ui.listen exit = %d, want %d", code, exitConfig)
+	}
+
+	// Unknown [ui] fields are rejected the same way as anywhere else.
+	write("\n[ui]\nbogus = 1\n")
+	if code := realMain([]string{"validate", "-config", cfgPath}); code != exitConfig {
+		t.Fatalf("unknown ui field exit = %d, want %d", code, exitConfig)
+	}
+
+	// A disabled panel fails clearly instead of spawning an agent that would
+	// never publish a panel address.
+	write("\n[ui]\nenabled = false\n")
+	if code := cmdPanel([]string{"-config", cfgPath}); code != exitFailure {
+		t.Fatalf("disabled panel exit = %d, want %d", code, exitFailure)
+	}
+}

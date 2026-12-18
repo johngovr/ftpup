@@ -35,6 +35,9 @@ type Options struct {
 	Listen   string
 	Log      Logger
 	Now      func() time.Time
+	// OnReady, when set, is called with the bound port once the panel is
+	// listening and has published its runtime file.
+	OnReady func(port int)
 }
 
 // Server is the read-only HTTP panel. Build it with New, hand Handler to a
@@ -102,6 +105,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	defer func() { _ = RemoveRuntime() }()
 	s.logf().Infof("panel listening on %s", ln.Addr())
+	if s.opts.OnReady != nil {
+		s.opts.OnReady(addr.Port)
+	}
 
 	srv := &http.Server{Handler: s.handler}
 	errCh := make(chan error, 1)

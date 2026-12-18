@@ -15,3 +15,11 @@ func OpenBrowser(url string) error {
 	}
 	return nil
 }
+
+// OpenPath reveals path (a file or directory) in Explorer.
+func OpenPath(path string) error {
+	if err := exec.Command("explorer.exe", path).Start(); err != nil {
+		return fmt.Errorf("explorer: %w", err)
+	}
+	return nil
+}

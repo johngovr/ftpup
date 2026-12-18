@@ -51,6 +51,22 @@ func RemoveRuntime() error {
 	return nil
 }
 
+// LiveRuntime returns the runtime info of a running agent, or nil when no live
+// agent is publishing an address. A stale file (dead pid) or a file without a
+// token is treated as absent.
+func LiveRuntime() *RuntimeInfo {
+	info, err := LoadRuntime()
+	if err != nil || info.Token == "" || !ProcessAlive(info.PID) {
+		return nil
+	}
+	return info
+}
+
+// PanelURL builds the one-time panel URL carrying the per-session token.
+func PanelURL(port int, token string) string {
+	return fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, token)
+}
+
 func writeRuntimeFile(path string, info RuntimeInfo) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {

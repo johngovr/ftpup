@@ -33,9 +33,14 @@ func cmdPanel(args []string) int {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		return exitConfig
 	}
-	if _, err := config.Load(cfgPath); err != nil {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		return exitConfig
+	}
+	if !cfg.UI.Enabled {
+		fmt.Fprintln(os.Stderr, "panel: the desktop panel is disabled (ui.enabled = false)")
+		return exitFailure
 	}
 
 	info, err := resolveAgent(cfgPath, panelStartTimeout)
@@ -43,7 +48,7 @@ func cmdPanel(args []string) int {
 		fmt.Fprintf(os.Stderr, "panel: %v\n", err)
 		return exitFailure
 	}
-	url := panelURL(info.Port, info.Token)
+	url := web.PanelURL(info.Port, info.Token)
 	if err := web.OpenBrowser(url); err != nil {
 		fmt.Fprintf(os.Stderr, "panel: %v\n", err)
 		fmt.Println(url)
@@ -56,7 +61,7 @@ func cmdPanel(args []string) int {
 // resolveAgent returns the running agent's address, launching a new agent when
 // none is alive. A stale runtime file (dead pid) is discarded first.
 func resolveAgent(cfgPath string, timeout time.Duration) (*web.RuntimeInfo, error) {
-	if info := liveAgent(); info != nil {
+	if info := web.LiveRuntime(); info != nil {
 		return info, nil
 	}
 	_ = web.RemoveRuntime()
@@ -67,21 +72,9 @@ func resolveAgent(cfgPath string, timeout time.Duration) (*web.RuntimeInfo, erro
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		time.Sleep(150 * time.Millisecond)
-		if info := liveAgent(); info != nil {
+		if info := web.LiveRuntime(); info != nil {
 			return info, nil
 		}
 	}
 	return nil, errors.New("agent did not publish a panel address in time")
-}
-
-func liveAgent() *web.RuntimeInfo {
-	info, err := web.LoadRuntime()
-	if err != nil || info.Token == "" || !web.ProcessAlive(info.PID) {
-		return nil
-	}
-	return info
-}
-
-func panelURL(port int, token string) string {
-	return fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, token)
 }

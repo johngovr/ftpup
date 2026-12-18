@@ -358,3 +358,63 @@ func TestNotifyConfig(t *testing.T) {
 		t.Fatal("expected invalid notify.min_interval error")
 	}
 }
+
+func TestUIConfigDefaults(t *testing.T) {
+	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	cfg, err := Load(writeConfig(t, base))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.UI.Enabled {
+		t.Fatal("ui.enabled defaults to true")
+	}
+	if cfg.UI.Listen != DefaultUIListen {
+		t.Fatalf("ui.listen default = %q, want %q", cfg.UI.Listen, DefaultUIListen)
+	}
+	if !cfg.UI.OpenBrowser {
+		t.Fatal("ui.open_browser defaults to true")
+	}
+	if !cfg.UI.Tray {
+		t.Fatal("ui.tray defaults to true")
+	}
+}
+
+func TestUIConfigOverrides(t *testing.T) {
+	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	body := base + "\n[ui]\nenabled = false\nlisten = \" 127.0.0.1:8080 \"\nopen_browser = false\ntray = false\n"
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.UI.Enabled {
+		t.Fatal("ui.enabled override not applied")
+	}
+	if cfg.UI.Listen != "127.0.0.1:8080" {
+		t.Fatalf("ui.listen = %q", cfg.UI.Listen)
+	}
+	if cfg.UI.OpenBrowser || cfg.UI.Tray {
+		t.Fatalf("ui overrides not applied: %+v", cfg.UI)
+	}
+}
+
+func TestUIConfigValidationErrors(t *testing.T) {
+	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"unknown field", base + "\n[ui]\nbogus = 1\n", "unknown config field"},
+		{"non-loopback listen", base + "\n[ui]\nlisten = \"0.0.0.0:0\"\n", "ui.listen"},
+		{"malformed listen", base + "\n[ui]\nlisten = \"nope\"\n", "ui.listen"},
+		{"empty host listen", base + "\n[ui]\nlisten = \":8080\"\n", "ui.listen"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
