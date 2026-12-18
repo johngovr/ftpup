@@ -126,7 +126,42 @@ async function loadNotifications() {
 
 async function loadStatus() {
   const data = await api("/api/status");
+  renderRuntime(data.daemon || {});
   document.getElementById("status-body").textContent = JSON.stringify(data, null, 2);
+}
+
+// renderRuntime draws the daemon's live runtime area. When the daemon is not
+// running (or the control channel is unavailable) it shows that state instead
+// of an error, and never blocks the rest of the panel.
+function renderRuntime(daemon) {
+  const summary = document.getElementById("runtime-status");
+  const files = document.getElementById("runtime-files");
+  files.replaceChildren();
+  if (!daemon.running) {
+    summary.textContent = "未运行" + (daemon.reason ? "（" + daemon.reason + "）" : "");
+    return;
+  }
+  const live = daemon.live || {};
+  summary.textContent =
+    (live.paused ? "已暂停" : "运行中") +
+    " · 在途 " + (live.in_flight || 0) +
+    " · 队列 " + (live.queued || 0) +
+    " · " + (live.connected ? "连接正常" : "连接中断") +
+    " · 重连 " + (live.reconnects || 0) + " 次";
+  for (const path of live.files || []) {
+    const li = document.createElement("li");
+    li.textContent = path;
+    files.append(li);
+  }
+}
+
+// Poll the runtime area so "is it working?" stays current. A failed poll only
+// degrades this area; it never surfaces as a fatal error.
+function pollRuntime() {
+  loadStatus().catch((err) => {
+    document.getElementById("runtime-status").textContent = "未运行（" + err.message + "）";
+    document.getElementById("runtime-files").replaceChildren();
+  });
 }
 
 // sendControl POSTs a functional-control command. The panel never sends one
@@ -248,6 +283,9 @@ function showError(err) {
 loadHistory().catch(showError);
 loadStats().catch(showError);
 loadNotifications().catch(showError);
-loadStatus().catch(showError);
+pollRuntime();
 loadControl().catch(showError);
 loadService().catch(showError);
+
+// Refresh the live runtime area roughly every two seconds.
+setInterval(pollRuntime, 2000);

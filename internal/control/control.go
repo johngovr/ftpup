@@ -58,9 +58,29 @@ type Request struct {
 // Response is one newline-delimited response line. Data is always an object so
 // clients can rely on its shape even for commands that carry no payload.
 type Response struct {
-	OK      bool           `json:"ok"`
-	Message string         `json:"message"`
-	Data    map[string]any `json:"data"`
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+	Data    any    `json:"data"`
+}
+
+// Snapshot is the daemon's live runtime state, returned by the status command.
+// It is assembled from in-memory counters only: reading it never touches the
+// state database and never affects uploads, deletes or batch delivery.
+type Snapshot struct {
+	// Paused reports whether the daemon is currently accepting new uploads.
+	Paused bool `json:"paused"`
+	// InFlight is the number of uploads a worker is transferring right now.
+	InFlight int `json:"in_flight"`
+	// Files lists the local paths of those in-flight uploads.
+	Files []string `json:"files"`
+	// Queued is the number of eligible files waiting for a worker.
+	Queued int `json:"queued"`
+	// Connected reports whether the daemon holds a usable remote connection;
+	// it is cleared when a transfer drops the connection and restored once a
+	// later transfer succeeds.
+	Connected bool `json:"connected"`
+	// Reconnects counts connection drops the daemon handled since it started.
+	Reconnects int `json:"reconnects"`
 }
 
 // Backend is the daemon behaviour the channel drives. It is satisfied by
@@ -70,8 +90,8 @@ type Backend interface {
 	Resume() error
 	RetryNow() error
 	FlushNow() error
-	// Paused reports whether the daemon is currently accepting new uploads.
-	Paused() bool
+	// Snapshot returns the daemon's live runtime state for the status command.
+	Snapshot() Snapshot
 }
 
 // handle maps one request to a response. An unknown verb and a backend error
@@ -99,7 +119,7 @@ func handle(b Backend, req Request) Response {
 		}
 		return success("report flush requested", nil)
 	case Status:
-		return success("status", map[string]any{"paused": b.Paused()})
+		return success("status", b.Snapshot())
 	default:
 		return Response{
 			OK:      false,
@@ -109,7 +129,7 @@ func handle(b Backend, req Request) Response {
 	}
 }
 
-func success(message string, data map[string]any) Response {
+func success(message string, data any) Response {
 	if data == nil {
 		data = map[string]any{}
 	}

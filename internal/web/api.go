@@ -204,14 +204,47 @@ type statusResponse struct {
 	UptimeSeconds int64         `json:"uptime_seconds"`
 	Listen        string        `json:"listen"`
 	Control       controlStatus `json:"control"`
+	Daemon        daemonStatus  `json:"daemon"`
 }
 
+// daemonStatus reports the daemon's live runtime state. Running is false with a
+// Reason whenever the control channel is disabled or cannot reach the daemon;
+// the panel then shows "not running" instead of failing.
+type daemonStatus struct {
+	Running bool           `json:"running"`
+	Reason  string         `json:"reason,omitempty"`
+	Live    map[string]any `json:"live,omitempty"`
+}
+
+// daemonUnavailableMessage explains why the panel's runtime area shows "not
+// running" when the control channel cannot reach the daemon.
+const daemonUnavailableMessage = "守护进程未运行"
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	now := s.opts.Now()
 	ctrl := controlStatus{Available: s.opts.Control != nil}
-	if !ctrl.Available {
+	daemon := daemonStatus{}
+	switch {
+	case !ctrl.Available:
 		ctrl.Reason = controlDisabledMessage
+		daemon.Reason = controlDisabledMessage
+	default:
+		resp, err := s.opts.Control.Do(r.Context(), control.Status)
+		switch {
+		case err != nil:
+			// A missing or broken channel is a graceful "not running", never a
+			// panel error, so it can never affect uploads, deletes or batches.
+			s.logf().Debugf("panel status: control channel unavailable: %v", err)
+			daemon.Reason = daemonUnavailableMessage
+		case !resp.OK:
+			daemon.Reason = resp.Message
+		default:
+			daemon.Running = true
+			if live, ok := resp.Data.(map[string]any); ok {
+				daemon.Live = live
+			}
+		}
 	}
+	now := s.opts.Now()
 	writeJSON(w, http.StatusOK, statusResponse{
 		Version:       s.opts.Version,
 		PID:           os.Getpid(),
@@ -219,6 +252,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		UptimeSeconds: int64(now.Sub(s.startedAt).Seconds()),
 		Listen:        s.boundAddr(),
 		Control:       ctrl,
+		Daemon:        daemon,
 	})
 }
 

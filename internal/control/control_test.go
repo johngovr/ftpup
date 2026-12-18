@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"reflect"
@@ -15,6 +16,9 @@ type fakeBackend struct {
 	calls  []Command
 	err    error
 	paused bool
+	// snap, when set, is returned verbatim from Snapshot; otherwise a minimal
+	// snapshot reflects the paused flag the fake tracks.
+	snap *Snapshot
 }
 
 func (b *fakeBackend) record(cmd Command) error {
@@ -40,7 +44,13 @@ func (b *fakeBackend) Resume() error {
 
 func (b *fakeBackend) RetryNow() error { return b.record(RetryNow) }
 func (b *fakeBackend) FlushNow() error { return b.record(FlushNow) }
-func (b *fakeBackend) Paused() bool    { return b.paused }
+
+func (b *fakeBackend) Snapshot() Snapshot {
+	if b.snap != nil {
+		return *b.snap
+	}
+	return Snapshot{Paused: b.paused}
+}
 
 func TestHandleDispatcher(t *testing.T) {
 	b := &fakeBackend{}
@@ -68,8 +78,20 @@ func TestHandleStatusReportsPaused(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("status ok=false: %q", resp.Message)
 	}
-	if resp.Data["paused"] != true {
-		t.Fatalf("status data = %v, want paused true", resp.Data)
+	// Assert the wire shape, not the in-process representation, so a future
+	// change to Data's Go type cannot break this test.
+	var decoded struct {
+		Data Snapshot `json:"data"`
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal status response: %v", err)
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal status response: %v", err)
+	}
+	if !decoded.Data.Paused {
+		t.Fatalf("status data = %+v, want paused true", decoded.Data)
 	}
 }
 
@@ -155,8 +177,57 @@ func TestClientServerRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Do(status): %v", err)
 	}
-	if resp.Data["paused"] != true {
-		t.Fatalf("status data = %v, want paused true", resp.Data)
+	live, ok := resp.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("status data type = %T, want a JSON object", resp.Data)
+	}
+	if live["paused"] != true {
+		t.Fatalf("status data = %v, want paused true", live)
+	}
+}
+
+// TestStatusSnapshotRoundTrip locks the status wire shape end to end: every
+// field of the daemon's live snapshot survives the newline-delimited JSON
+// protocol unchanged.
+func TestStatusSnapshotRoundTrip(t *testing.T) {
+	b := &fakeBackend{snap: &Snapshot{
+		Paused:     true,
+		InFlight:   2,
+		Files:      []string{"/in/a.txt", "/in/b.txt"},
+		Queued:     3,
+		Connected:  true,
+		Reconnects: 1,
+	}}
+	_, addr := startServer(t, b)
+	c := testClient(addr)
+
+	resp, err := c.Do(context.Background(), Status)
+	if err != nil {
+		t.Fatalf("Do(status): %v", err)
+	}
+	if !resp.OK {
+		t.Fatalf("status ok=false message=%q", resp.Message)
+	}
+	// Decode the wire object back into the typed snapshot to prove each field
+	// survives the newline-delimited JSON protocol unchanged.
+	raw, err := json.Marshal(resp.Data)
+	if err != nil {
+		t.Fatalf("marshal status data: %v", err)
+	}
+	var got Snapshot
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal status data: %v", err)
+	}
+	want := Snapshot{
+		Paused:     true,
+		InFlight:   2,
+		Files:      []string{"/in/a.txt", "/in/b.txt"},
+		Queued:     3,
+		Connected:  true,
+		Reconnects: 1,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("status snapshot = %+v, want %+v", got, want)
 	}
 }
 

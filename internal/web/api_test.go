@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/state"
 	"github.com/johngovr/ftpup/internal/testutil"
 )
@@ -326,6 +327,11 @@ type statusBody struct {
 		Available bool   `json:"available"`
 		Reason    string `json:"reason"`
 	} `json:"control"`
+	Daemon struct {
+		Running bool              `json:"running"`
+		Reason  string            `json:"reason"`
+		Live    *control.Snapshot `json:"live"`
+	} `json:"daemon"`
 }
 
 func TestStatusEndpoint(t *testing.T) {

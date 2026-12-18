@@ -8,11 +8,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/johngovr/ftpup/internal/config"
+	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/mailer"
 	"github.com/johngovr/ftpup/internal/notify"
 	"github.com/johngovr/ftpup/internal/scanner"
@@ -82,6 +84,26 @@ type App struct {
 	lastDeleteTry map[string]time.Time
 	running       bool
 	paused        bool
+
+	// The fields below back the status snapshot the control channel serves.
+	// They are all in-memory only and never touch the state database.
+	//
+	// active tracks the files a worker is uploading right now.
+	active map[string]bool
+	// queues points at the Run loop's waiting channels so a status query can
+	// report queue depth without disturbing the loop; it is nil while Run is
+	// not live.
+	queues *runQueues
+	// connected and reconnects describe the remote connection's health.
+	connected  bool
+	reconnects int
+}
+
+// runQueues names the Run loop's waiting queues so the status snapshot can read
+// their depth. Reading len of a live channel from another goroutine is safe.
+type runQueues struct {
+	eligible chan string
+	jobs     chan string
 }
 
 // command is a functional-control instruction delivered to the Run loop.
@@ -104,6 +126,7 @@ func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail 
 		clock:         realClock{loc: cfg.General.Location},
 		lastDeleteTry: make(map[string]time.Time),
 		control:       make(chan command, 8),
+		active:        make(map[string]bool),
 	}
 	a.scan = scanner.New(scanner.Config{
 		Dirs:              cfg.Watch.Roots(),
@@ -163,6 +186,61 @@ func (a *App) setPaused(v bool) {
 	a.mu.Unlock()
 }
 
+// Snapshot returns the daemon's live runtime state for the control channel's
+// status command: in-flight uploads, queue depth and connection health. It
+// reads in-memory counters only, so querying it cannot affect uploads, deletes
+// or batch delivery.
+func (a *App) Snapshot() control.Snapshot {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	snap := control.Snapshot{
+		Paused:     a.paused,
+		InFlight:   len(a.active),
+		Files:      make([]string, 0, len(a.active)),
+		Connected:  a.connected,
+		Reconnects: a.reconnects,
+	}
+	for p := range a.active {
+		snap.Files = append(snap.Files, p)
+	}
+	sort.Strings(snap.Files)
+	if a.queues != nil {
+		snap.Queued = len(a.queues.eligible) + len(a.queues.jobs)
+	}
+	return snap
+}
+
+// beginUpload and endUpload track files a worker is transferring so the status
+// snapshot can name them.
+func (a *App) beginUpload(p string) {
+	a.mu.Lock()
+	a.active[p] = true
+	a.mu.Unlock()
+}
+
+func (a *App) endUpload(p string) {
+	a.mu.Lock()
+	delete(a.active, p)
+	a.mu.Unlock()
+}
+
+// noteConnected and noteConnectionDrop record the remote connection's health as
+// transfers complete: a drop is counted and marks the daemon disconnected until
+// the next transfer succeeds.
+func (a *App) noteConnected() {
+	a.mu.Lock()
+	a.connected = true
+	a.mu.Unlock()
+}
+
+func (a *App) noteConnectionDrop() {
+	a.mu.Lock()
+	a.connected = false
+	a.reconnects++
+	a.mu.Unlock()
+}
+
 // handleCommand applies one functional-control command. It runs on the Run
 // loop, so it can safely call flush, which touches the loop's report state.
 func (a *App) handleCommand(cmd command, flush func()) {
@@ -218,10 +296,12 @@ func (a *App) Run(ctx context.Context) error {
 	a.mu.Lock()
 	a.running = true
 	a.paused = false
+	a.connected = true
 	a.mu.Unlock()
 	defer func() {
 		a.mu.Lock()
 		a.running = false
+		a.queues = nil
 		a.mu.Unlock()
 	}()
 
@@ -231,6 +311,9 @@ func (a *App) Run(ctx context.Context) error {
 	eligible := make(chan string, 1024)
 	jobs := make(chan string, 1024)
 	results := make(chan result, 1024)
+	a.mu.Lock()
+	a.queues = &runQueues{eligible: eligible, jobs: jobs}
+	a.mu.Unlock()
 
 	var scanWG sync.WaitGroup
 	scanWG.Add(1)
@@ -554,11 +637,18 @@ func (a *App) worker(ctx context.Context, jobs <-chan string, results chan<- res
 					continue
 				}
 			}
+			a.beginUpload(p)
 			r := a.process(ctx, t, p)
-			if r.reconnect && t != nil {
-				a.log.Debugf("reconnect: closing target after %s", p)
-				_ = t.Close()
-				t = nil
+			a.endUpload(p)
+			if r.reconnect {
+				a.noteConnectionDrop()
+				if t != nil {
+					a.log.Debugf("reconnect: closing target after %s", p)
+					_ = t.Close()
+					t = nil
+				}
+			} else {
+				a.noteConnected()
 			}
 			results <- r
 		}

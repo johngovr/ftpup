@@ -142,3 +142,75 @@ func TestStatusReportsControlDisabledReason(t *testing.T) {
 		t.Fatal("disabled control must carry a reason")
 	}
 }
+
+// TestStatusEndpointSurfacesLiveDaemonState proves the panel's status endpoint
+// relays the daemon's live snapshot from the control channel.
+func TestStatusEndpointSurfacesLiveDaemonState(t *testing.T) {
+	fake := &fakeControl{resp: control.Response{
+		OK:      true,
+		Message: "status",
+		Data: map[string]any{
+			"paused": true, "in_flight": 2,
+			"files":  []any{"/in/a.txt", "/in/b.txt"},
+			"queued": 3, "connected": true, "reconnects": 1,
+		},
+	}}
+	srv := panelWithControl(t, fake)
+
+	body := decode[statusBody](t, get(t, srv, "/api/status"))
+	if !body.Daemon.Running {
+		t.Fatalf("daemon running = false, body %+v", body.Daemon)
+	}
+	live := body.Daemon.Live
+	if live == nil {
+		t.Fatal("live snapshot missing while the daemon is running")
+	}
+	if !live.Paused || !live.Connected {
+		t.Fatalf("live = %+v", live)
+	}
+	if live.InFlight != 2 || live.Queued != 3 || live.Reconnects != 1 {
+		t.Fatalf("live counters = %+v", live)
+	}
+	if len(live.Files) != 2 {
+		t.Fatalf("live files = %v", live.Files)
+	}
+	if got := fake.commands(); len(got) != 1 || got[0] != control.Status {
+		t.Fatalf("panel did not poll status exactly once: %v", got)
+	}
+}
+
+// TestStatusDegradesWhenDaemonUnavailable keeps a stopped daemon from turning
+// the panel's status query into an error: it reports "not running" with a
+// reason and HTTP 200.
+func TestStatusDegradesWhenDaemonUnavailable(t *testing.T) {
+	fake := &fakeControl{err: context.DeadlineExceeded}
+	srv := panelWithControl(t, fake)
+
+	rec := get(t, srv, "/api/status")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := decode[statusBody](t, rec)
+	if body.Daemon.Running {
+		t.Fatal("daemon reported running although the channel failed")
+	}
+	if body.Daemon.Reason == "" {
+		t.Fatal("unavailable daemon must carry a reason")
+	}
+	if body.Daemon.Live != nil {
+		t.Fatalf("live must be omitted when unavailable, got %v", body.Daemon.Live)
+	}
+}
+
+// TestStatusDegradesWhenControlDisabled covers a panel with no control client:
+// the runtime area is disabled with the same reason the control section shows.
+func TestStatusDegradesWhenControlDisabled(t *testing.T) {
+	srv := panelWithControl(t, nil)
+	body := decode[statusBody](t, get(t, srv, "/api/status"))
+	if body.Daemon.Running {
+		t.Fatal("daemon reported running without a control client")
+	}
+	if body.Daemon.Reason != body.Control.Reason {
+		t.Fatalf("daemon reason %q must match control reason %q", body.Daemon.Reason, body.Control.Reason)
+	}
+}
