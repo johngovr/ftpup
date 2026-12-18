@@ -59,6 +59,11 @@ func New(actions Actions, log Logger) (*Tray, error) {
 	m := b.menu()
 	buildMenu(m, actions)
 	b.setMenu(m)
+	// A left-click on the icon opens the panel, matching the menu's first item.
+	// With no panel action there is nothing to wire (a no-op click).
+	if actions.OpenPanel != nil {
+		b.setOnClick(actions.OpenPanel)
+	}
 	b.show()
 	if log != nil {
 		log.Infof("tray icon shown")
@@ -92,11 +97,13 @@ func addAction(m menu, label string, onClick func()) {
 	item.setDisabled(onClick == nil)
 }
 
-// backend is the platform tray. The menu seam keeps wiring testable without a
-// real desktop.
+// backend is the platform tray. The menu and click seams keep wiring testable
+// without a real desktop.
 type backend interface {
 	setIcon(png []byte)
 	setTooltip(text string)
+	// setOnClick registers a left-click handler on the icon.
+	setOnClick(fn func())
 	menu() menu
 	setMenu(m menu)
 	show()

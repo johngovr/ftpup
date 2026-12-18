@@ -423,6 +423,30 @@ func TestControlConfigDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+// TestLoopbackListenHelpers pins the shared loopback vocabulary: the panel and
+// the config loader must agree on what counts as a loopback bind address.
+func TestLoopbackListenHelpers(t *testing.T) {
+	for _, host := range []string{"localhost", "127.0.0.1", "127.5.6.7", "::1"} {
+		if !IsLoopbackHost(host) {
+			t.Errorf("IsLoopbackHost(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"", "0.0.0.0", "192.168.1.1", "example.com", "::"} {
+		if IsLoopbackHost(host) {
+			t.Errorf("IsLoopbackHost(%q) = true, want false", host)
+		}
+	}
+	if err := ValidateLoopbackListen("127.0.0.1:0"); err != nil {
+		t.Errorf("ValidateLoopbackListen(loopback) = %v, want nil", err)
+	}
+	if err := ValidateLoopbackListen("0.0.0.0:0"); err == nil {
+		t.Error("ValidateLoopbackListen(non-loopback) = nil, want error")
+	}
+	if err := ValidateLoopbackListen("nope"); err == nil {
+		t.Error("ValidateLoopbackListen(malformed) = nil, want error")
+	}
+}
+
 func TestUIConfigValidationErrors(t *testing.T) {
 	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
 	cases := []struct {

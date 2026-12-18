@@ -127,7 +127,19 @@ async function loadNotifications() {
 async function loadStatus() {
   const data = await api("/api/status");
   renderRuntime(data.daemon || {});
+  renderControl(data.control || {});
   document.getElementById("status-body").textContent = JSON.stringify(data, null, 2);
+}
+
+// renderControl greys the functional-control buttons out when the daemon's
+// control channel is disabled and shows why. It reuses the /api/status payload
+// already fetched by loadStatus, so the panel asks for it only once.
+function renderControl(control) {
+  for (const button of document.querySelectorAll("#control .controls button")) {
+    button.disabled = !control.available;
+  }
+  document.getElementById("control-note").textContent =
+    control.available ? "" : (control.reason || "控制通道不可用");
 }
 
 // renderRuntime draws the daemon's live runtime area. When the daemon is not
@@ -177,18 +189,6 @@ async function sendControl(cmd) {
     ok: res.ok && data.ok !== false,
     message: data.message || data.error || ("HTTP " + res.status),
   };
-}
-
-// loadControl greys the buttons out when the daemon's control channel is
-// disabled and shows why.
-async function loadControl() {
-  const data = await api("/api/status");
-  const control = data.control || {};
-  for (const button of document.querySelectorAll("#control .controls button")) {
-    button.disabled = !control.available;
-  }
-  document.getElementById("control-note").textContent =
-    control.available ? "" : (control.reason || "控制通道不可用");
 }
 
 async function runControl(cmd, label) {
@@ -283,8 +283,9 @@ function showError(err) {
 loadHistory().catch(showError);
 loadStats().catch(showError);
 loadNotifications().catch(showError);
+// pollRuntime fetches /api/status once and renders both the live runtime area
+// and the functional-control availability, so there is no second status fetch.
 pollRuntime();
-loadControl().catch(showError);
 loadService().catch(showError);
 
 // Refresh the live runtime area roughly every two seconds.

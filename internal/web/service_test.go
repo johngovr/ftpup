@@ -150,7 +150,10 @@ func TestServiceActionRejectsUnknownAction(t *testing.T) {
 	}
 }
 
-func TestServiceActionReportsControllerError(t *testing.T) {
+// TestServiceActionHidesControllerError requires the panel to log a failed
+// process-control action without relaying the controller's raw (systemctl/SCM)
+// output to the browser.
+func TestServiceActionHidesControllerError(t *testing.T) {
 	fake := &fakeService{
 		status: service.Status{State: service.StateStopped, Controllable: true},
 		err:    errors.New("systemctl: interactive authentication required"),
@@ -161,8 +164,11 @@ func TestServiceActionReportsControllerError(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "interactive authentication required") {
-		t.Fatalf("controller failure must be reported, got %s", rec.Body.String())
+	if strings.Contains(rec.Body.String(), "interactive authentication required") {
+		t.Fatalf("controller detail leaked to the browser: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "service action failed") {
+		t.Fatalf("expected a fixed failure message, got %s", rec.Body.String())
 	}
 }
 

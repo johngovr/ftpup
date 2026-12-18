@@ -41,17 +41,38 @@ func TestSecurityRejectsForeignHost(t *testing.T) {
 	}
 }
 
-func TestSecurityRejectsForeignOrigin(t *testing.T) {
+// TestSecurityOriginMustMatchHost requires the Origin to name the same host
+// (and port) as the request Host. A loopback origin on another port is a
+// different origin and must be refused, not accepted just because it is
+// loopback.
+func TestSecurityOriginMustMatchHost(t *testing.T) {
 	loc := time.UTC
 	srv, _ := seedPanel(t, loc, nil)
+
+	// A foreign origin is rejected.
 	rec := do(t, srv.Handler(), http.MethodGet, "http://127.0.0.1/api/status", testToken, "127.0.0.1", "http://evil.example.com")
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("foreign origin status = %d, want 403", rec.Code)
 	}
-
+	// A loopback origin on a different port than the request Host is rejected.
 	rec = do(t, srv.Handler(), http.MethodGet, "http://127.0.0.1/api/status", testToken, "127.0.0.1", "http://127.0.0.1:9999")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-port loopback origin status = %d, want 403", rec.Code)
+	}
+	// A non-http origin is rejected.
+	rec = do(t, srv.Handler(), http.MethodGet, "http://127.0.0.1/api/status", testToken, "127.0.0.1", "https://127.0.0.1")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("https origin status = %d, want 403", rec.Code)
+	}
+	// The panel's own origin (scheme http, host equal to the request Host) passes.
+	rec = do(t, srv.Handler(), http.MethodGet, "http://127.0.0.1:8080/api/status", testToken, "127.0.0.1:8080", "http://127.0.0.1:8080")
 	if rec.Code != http.StatusOK {
-		t.Fatalf("loopback origin status = %d, want 200", rec.Code)
+		t.Fatalf("same-origin status = %d, want 200", rec.Code)
+	}
+	// A missing Origin (same-origin browser GET) passes.
+	rec = do(t, srv.Handler(), http.MethodGet, "http://127.0.0.1/api/status", testToken, "127.0.0.1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("missing origin status = %d, want 200", rec.Code)
 	}
 }
 

@@ -412,8 +412,8 @@ sudo systemctl status ftpup
   `ignore_patterns` 或将其显式排除。
 - 校验仅比较远程 size，不做内容哈希（FTP 无标准化校验命令）；`verify_retries` 只缓解
   元数据延迟，不保证内容一致。
-- 面板与本地控制通道仅限本机：面板只监听回环地址并要求 token，控制通道由操作系统
-  按用户隔离；无对外 HTTP 状态端点、无配置热加载、当前仅一个生效远程目标。
+- 面板与本地控制通道仅限本机：面板只监听回环地址并要求 token（`GET /api/status` 等状态
+  端点不对外暴露），控制通道由操作系统按用户隔离；无配置热加载、当前仅一个生效远程目标。
 - 桌面通知支持 Windows 与 Linux；需要用户会话中运行 `ftpup agent`（未运行时事件保留
   最多 7 天，代理启动后补显）。Windows toast 以 Windows PowerShell 的 AppID 显示；
   Linux 依赖 `notify-send`（`libnotify-bin`）与 freedesktop 通知服务，GNOME 横幅显示在

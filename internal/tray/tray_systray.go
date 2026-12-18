@@ -22,6 +22,7 @@ type systrayBackend struct {
 
 func (b *systrayBackend) setIcon(png []byte)     { b.tray.SetIcon(png) }
 func (b *systrayBackend) setTooltip(text string) { b.tray.SetTooltip(text) }
+func (b *systrayBackend) setOnClick(fn func())   { b.tray.OnClick(fn) }
 func (b *systrayBackend) menu() menu             { return &systrayMenu{menu: systray.NewMenu()} }
 func (b *systrayBackend) setMenu(m menu)         { b.tray.SetMenu(m.(*systrayMenu).menu) }
 func (b *systrayBackend) show()                  { b.tray.Show() }

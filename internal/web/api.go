@@ -49,7 +49,7 @@ func (s *Server) security(next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "forbidden host")
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" && !originAllowed(origin) {
+		if origin := r.Header.Get("Origin"); origin != "" && !originAllowed(origin, r.Host) {
 			writeError(w, http.StatusForbidden, "forbidden origin")
 			return
 		}
@@ -72,12 +72,16 @@ func hostAllowed(host string) bool {
 	return loopbackHost(h)
 }
 
-func originAllowed(origin string) bool {
+// originAllowed accepts an Origin only when it is the same http origin as the
+// request Host. It is deliberately narrower than hostAllowed: a loopback origin
+// on another port is a different origin, and accepting it would widen the CSRF
+// and DNS-rebinding surface.
+func originAllowed(origin, host string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "http" {
 		return false
 	}
-	return hostAllowed(u.Host)
+	return strings.EqualFold(u.Host, host)
 }
 
 // splitHostPort tolerates a bare host without a port.
@@ -341,8 +345,10 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := run(r.Context()); err != nil {
+		// The controller error can carry systemctl/SCM output; log it but never
+		// relay the raw detail to the browser.
 		s.logf().Warnf("panel service %s: %v", req.Action, err)
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, "service action failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

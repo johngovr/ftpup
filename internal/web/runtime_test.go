@@ -23,7 +23,7 @@ func TestRuntimeFileRoundTrip(t *testing.T) {
 		t.Fatalf("runtime path = %s", path)
 	}
 
-	want := RuntimeInfo{Port: 43210, Token: "abc", PID: os.Getpid(), Version: "test"}
+	want := RuntimeInfo{Host: "127.0.0.1", Port: 43210, Token: "abc", PID: os.Getpid(), Version: "test"}
 	if err := WriteRuntime(want); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestLiveRuntimeRequiresLiveProcessAndToken(t *testing.T) {
 		t.Fatalf("LiveRuntime without a token = %+v, want nil", got)
 	}
 
-	want := RuntimeInfo{Port: 43210, Token: "tok", PID: os.Getpid(), Version: "v1"}
+	want := RuntimeInfo{Host: "127.0.0.1", Port: 43210, Token: "tok", PID: os.Getpid(), Version: "v1"}
 	if err := WriteRuntime(want); err != nil {
 		t.Fatal(err)
 	}
@@ -114,13 +114,13 @@ func TestServePublishesRuntimeAndNotifiesReady(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ro.Close() })
 
-	ready := make(chan int, 1)
+	ready := make(chan string, 1)
 	srv, err := New(Options{
 		Store:  ro,
 		Token:  testToken,
 		Listen: "127.0.0.1:0",
-		OnReady: func(port int) {
-			ready <- port
+		OnReady: func(url string) {
+			ready <- url
 		},
 	})
 	if err != nil {
@@ -132,16 +132,19 @@ func TestServePublishesRuntimeAndNotifiesReady(t *testing.T) {
 	go func() { done <- srv.Serve(ctx) }()
 
 	select {
-	case port := <-ready:
-		if port <= 0 {
-			t.Fatalf("OnReady port = %d", port)
-		}
+	case url := <-ready:
 		info, err := LoadRuntime()
 		if err != nil {
 			t.Fatalf("LoadRuntime: %v", err)
 		}
-		if info.Port != port || info.Token != testToken || info.PID != os.Getpid() {
-			t.Fatalf("runtime info = %+v, want port %d token %q pid %d", info, port, testToken, os.Getpid())
+		if info.Port <= 0 || info.Token != testToken || info.PID != os.Getpid() {
+			t.Fatalf("runtime info = %+v", info)
+		}
+		if info.Host != "127.0.0.1" {
+			t.Fatalf("runtime host = %q, want 127.0.0.1", info.Host)
+		}
+		if url != info.URL() {
+			t.Fatalf("OnReady url = %q, want %q", url, info.URL())
 		}
 	case <-time.After(5 * time.Second):
 		cancel()

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/johngovr/ftpup/internal/config"
@@ -48,14 +49,25 @@ func cmdPanel(args []string) int {
 		fmt.Fprintf(os.Stderr, "panel: %v\n", err)
 		return exitFailure
 	}
-	url := web.PanelURL(info.Port, info.Token)
+	url := info.URL()
 	if err := web.OpenBrowser(url); err != nil {
 		fmt.Fprintf(os.Stderr, "panel: %v\n", err)
 		fmt.Println(url)
 		return exitFailure
 	}
-	fmt.Printf("panel opened at http://127.0.0.1:%d/\n", info.Port)
+	fmt.Printf("panel opened at %s\n", panelAddr(info))
 	return exitOK
+}
+
+// panelAddr is the panel's listening URL for the console, without the per-session
+// token. It derives from RuntimeInfo.URL so the bound host and IPv6 bracketing
+// have a single source.
+func panelAddr(info *web.RuntimeInfo) string {
+	url := info.URL()
+	if i := strings.IndexByte(url, '?'); i >= 0 {
+		url = url[:i]
+	}
+	return url
 }
 
 // resolveAgent returns the running agent's address, launching a new agent when

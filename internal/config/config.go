@@ -668,20 +668,38 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// IsLoopbackHost reports whether host names the loopback interface: the
+// literal "localhost" or a loopback IP address. It is the single source of
+// truth shared by the config validator and the panel.
+func IsLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidateLoopbackListen rejects a host:port bind address whose host is not
+// loopback, so the panel can never be reachable from the network. Callers add
+// their own field prefix ("ui.listen" / "web").
+func ValidateLoopbackListen(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid address %q: %w", addr, err)
+	}
+	if !IsLoopbackHost(host) {
+		return fmt.Errorf("%q must bind to the loopback interface", addr)
+	}
+	return nil
+}
+
 // validateUIListen rejects panel bind addresses that are not loopback. The
 // panel must never be reachable from the network.
 func validateUIListen(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("ui.listen: invalid address %q: %w", addr, err)
+	if err := ValidateLoopbackListen(addr); err != nil {
+		return fmt.Errorf("ui.listen: %w", err)
 	}
-	if host == "localhost" {
-		return nil
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return nil
-	}
-	return fmt.Errorf("ui.listen: %q must bind to the loopback interface", addr)
+	return nil
 }
 
 // ResolveSecrets reads required passwords from the environment. Any missing

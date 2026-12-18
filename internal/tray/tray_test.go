@@ -11,19 +11,21 @@ type fakeBackend struct {
 	icon     []byte
 	tooltip  string
 	m        *fakeMenu
+	onClick  func()
 	shown    bool
 	removed  bool
 	removals int
 	runErr   error
 }
 
-func (b *fakeBackend) setIcon(png []byte)  { b.icon = png }
-func (b *fakeBackend) setTooltip(t string) { b.tooltip = t }
-func (b *fakeBackend) menu() menu          { b.m = &fakeMenu{}; return b.m }
-func (b *fakeBackend) setMenu(menu)        {}
-func (b *fakeBackend) show()               { b.shown = true }
-func (b *fakeBackend) run() error          { return b.runErr }
-func (b *fakeBackend) remove()             { b.removed = true; b.removals++ }
+func (b *fakeBackend) setIcon(png []byte)   { b.icon = png }
+func (b *fakeBackend) setTooltip(t string)  { b.tooltip = t }
+func (b *fakeBackend) setOnClick(fn func()) { b.onClick = fn }
+func (b *fakeBackend) menu() menu           { b.m = &fakeMenu{}; return b.m }
+func (b *fakeBackend) setMenu(menu)         {}
+func (b *fakeBackend) show()                { b.shown = true }
+func (b *fakeBackend) run() error           { return b.runErr }
+func (b *fakeBackend) remove()              { b.removed = true; b.removals++ }
 
 type fakeMenu struct{ items []*fakeItem }
 
@@ -96,6 +98,39 @@ func TestNewBuildsMenuAndShowsIcon(t *testing.T) {
 	}
 	if items[0].disabled || items[3].disabled || items[4].disabled {
 		t.Fatal("available actions must stay enabled")
+	}
+}
+
+// TestNewWiresIconClickToPanel requires a left-click on the icon to run the
+// panel action, matching the menu's first item.
+func TestNewWiresIconClickToPanel(t *testing.T) {
+	be := &fakeBackend{}
+	swapBackend(t, be, nil)
+
+	clicks := 0
+	if _, err := New(Actions{OpenPanel: func() { clicks++ }}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if be.onClick == nil {
+		t.Fatal("left-click handler was not wired to the panel action")
+	}
+	be.onClick()
+	if clicks != 1 {
+		t.Fatalf("left-click opened the panel %d times, want 1", clicks)
+	}
+}
+
+// TestNewLeavesIconClickUnwiredWithoutPanelAction covers the no-action case: the
+// tray must not register a click handler when no panel action is available.
+func TestNewLeavesIconClickUnwiredWithoutPanelAction(t *testing.T) {
+	be := &fakeBackend{}
+	swapBackend(t, be, nil)
+
+	if _, err := New(Actions{Quit: func() {}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if be.onClick != nil {
+		t.Fatal("left-click must stay unwired when no panel action is set")
 	}
 }
 

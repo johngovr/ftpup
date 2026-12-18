@@ -61,9 +61,19 @@ type Options struct {
 	Runtime func() *web.RuntimeInfo
 }
 
+// trayRunner is the subset of tray.Tray the agent drives: pump the platform
+// message loop and remove the icon. It is an interface so the agent's degrade
+// and shutdown paths can be tested with a fake tray.
+type trayRunner interface {
+	Run() error
+	Close()
+}
+
 // newTray builds the platform tray. It is a variable so the agent's degrade
 // path can be tested without a real desktop.
-var newTray = tray.New
+var newTray = func(actions tray.Actions, log tray.Logger) (trayRunner, error) {
+	return tray.New(actions, log)
+}
 
 // Agent runs the desktop notification poller together with the read-only panel
 // and, when available, the system tray. A panel or tray failure is logged and
@@ -98,8 +108,8 @@ func New(opts Options) (*Agent, error) {
 		Service:  opts.Service,
 	}
 	if opts.AutoOpen {
-		webOpts.OnReady = func(port int) {
-			if err := opts.OpenURL(web.PanelURL(port, opts.Token)); err != nil {
+		webOpts.OnReady = func(url string) {
+			if err := opts.OpenURL(url); err != nil {
 				opts.Log.Warnf("open panel: %v", err)
 			}
 		}
@@ -159,6 +169,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		// Run returns once Close removes the icon; closing again guarantees
 		// removal even if the message loop exited by itself.
 		tr.Close()
+		// If the message loop returned on its own (not via Close), the panel
+		// and poller would otherwise wait on a context that never gets
+		// cancelled. cancel is idempotent, so this is safe in both cases.
+		cancel()
 		if err != nil {
 			a.log.Errorf("tray stopped: %v", err)
 		}
@@ -206,7 +220,7 @@ func (a *Agent) control(cmd control.Command) {
 
 // startTray shows the tray icon, or returns nil when the tray is disabled or
 // the platform has no usable tray host.
-func (a *Agent) startTray(quit func()) *tray.Tray {
+func (a *Agent) startTray(quit func()) trayRunner {
 	if !a.opts.Tray {
 		return nil
 	}
@@ -225,7 +239,7 @@ func (a *Agent) openPanel() {
 		a.log.Warnf("open panel: no running agent address")
 		return
 	}
-	if err := a.opts.OpenURL(web.PanelURL(info.Port, info.Token)); err != nil {
+	if err := a.opts.OpenURL(info.URL()); err != nil {
 		a.log.Warnf("open panel: %v", err)
 	}
 }

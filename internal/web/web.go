@@ -10,13 +10,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/config"
 	"github.com/johngovr/ftpup/internal/service"
 	"github.com/johngovr/ftpup/internal/state"
 )
 
 // DefaultListen binds an ephemeral port on the loopback interface. The panel
-// never listens on an external address.
-const DefaultListen = "127.0.0.1:0"
+// never listens on an external address. It reuses the config default so the
+// panel and the config layer cannot drift apart.
+const DefaultListen = config.DefaultUIListen
 
 // Logger is the subset of logging.Logger used by the panel.
 type Logger interface {
@@ -44,9 +46,10 @@ type Options struct {
 	// daemon service. When nil the panel reports process control unavailable
 	// and disables its service buttons.
 	Service service.Controller
-	// OnReady, when set, is called with the bound port once the panel is
-	// listening and has published its runtime file.
-	OnReady func(port int)
+	// OnReady, when set, is called with the full panel URL (bound host, port
+	// and token) once the panel is listening and has published its runtime
+	// file.
+	OnReady func(url string)
 }
 
 // Server is the read-only HTTP panel. Build it with New, hand Handler to a
@@ -104,18 +107,20 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.mu.Lock()
 	s.bound = ln.Addr().String()
 	s.mu.Unlock()
-	if err := WriteRuntime(RuntimeInfo{
+	info := RuntimeInfo{
+		Host:    addr.IP.String(),
 		Port:    addr.Port,
 		Token:   s.opts.Token,
 		PID:     os.Getpid(),
 		Version: s.opts.Version,
-	}); err != nil {
+	}
+	if err := WriteRuntime(info); err != nil {
 		return err
 	}
 	defer func() { _ = RemoveRuntime() }()
 	s.logf().Infof("panel listening on %s", ln.Addr())
 	if s.opts.OnReady != nil {
-		s.opts.OnReady(addr.Port)
+		s.opts.OnReady(info.URL())
 	}
 
 	srv := &http.Server{Handler: s.handler}
@@ -156,23 +161,16 @@ func (s *Server) boundAddr() string {
 }
 
 func validateListen(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("web: invalid listen address %q: %w", addr, err)
-	}
-	if !loopbackHost(host) {
-		return fmt.Errorf("web: listen address %q must bind to the loopback interface", addr)
+	if err := config.ValidateLoopbackListen(addr); err != nil {
+		return fmt.Errorf("web: %w", err)
 	}
 	return nil
 }
 
-func loopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
+// loopbackHost reports whether host names the loopback interface. It reuses the
+// config validator so the panel and the config layer never disagree about what
+// counts as loopback.
+func loopbackHost(host string) bool { return config.IsLoopbackHost(host) }
 
 type discardLogger struct{}
 

@@ -124,9 +124,16 @@ func TestTrayDisabled(t *testing.T) {
 	}
 }
 
+// fakeTray is a tray whose message loop returns immediately, so the agent's
+// shutdown path can be tested without a real desktop.
+type fakeTray struct{}
+
+func (f *fakeTray) Run() error { return nil }
+func (f *fakeTray) Close()     {}
+
 func TestTrayDegradesWhenUnavailable(t *testing.T) {
 	old := newTray
-	newTray = func(tray.Actions, tray.Logger) (*tray.Tray, error) {
+	newTray = func(tray.Actions, tray.Logger) (trayRunner, error) {
 		return nil, errors.New("no tray host")
 	}
 	t.Cleanup(func() { newTray = old })
@@ -139,14 +146,42 @@ func TestTrayDegradesWhenUnavailable(t *testing.T) {
 
 func TestTrayStartsWhenAvailable(t *testing.T) {
 	old := newTray
-	newTray = func(tray.Actions, tray.Logger) (*tray.Tray, error) {
-		return &tray.Tray{}, nil
+	newTray = func(tray.Actions, tray.Logger) (trayRunner, error) {
+		return &fakeTray{}, nil
 	}
 	t.Cleanup(func() { newTray = old })
 
 	a := newActionAgent(t, Options{Tray: true})
 	if tr := a.startTray(func() {}); tr == nil {
 		t.Fatal("tray did not start although one is available")
+	}
+}
+
+// TestRunReturnsWhenTrayLoopExits guards the shutdown path: when the platform
+// message loop returns on its own (not through a context cancellation), Run
+// must cancel the panel and poller so it does not hang waiting for them.
+func TestRunReturnsWhenTrayLoopExits(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", testutil.TempDir(t))
+	old := newTray
+	newTray = func(tray.Actions, tray.Logger) (trayRunner, error) {
+		return &fakeTray{}, nil
+	}
+	t.Cleanup(func() { newTray = old })
+
+	a := newActionAgent(t, Options{Tray: true})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run hung after the tray message loop returned")
 	}
 }
 

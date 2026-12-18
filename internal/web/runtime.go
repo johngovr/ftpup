@@ -8,15 +8,34 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // RuntimeInfo is the content of the agent runtime file. It lets `ftpup panel`
 // and the tray locate a running agent without guessing the ephemeral port.
 type RuntimeInfo struct {
+	// Host is the host the listener is bound to (an IP literal, no brackets for
+	// IPv6). An empty host falls back to 127.0.0.1 in URL.
+	Host    string `json:"host"`
 	Port    int    `json:"port"`
 	Token   string `json:"token"`
 	PID     int    `json:"pid"`
 	Version string `json:"version"`
+}
+
+// URL builds the one-time panel URL carrying the per-session token. It uses the
+// actual bound host, so a panel listening on localhost or [::1] is reachable;
+// IPv6 hosts are bracketed in the URL. An absent host falls back to the
+// documented loopback literal.
+func (info RuntimeInfo) URL() string {
+	host := info.Host
+	switch {
+	case host == "":
+		host = "127.0.0.1"
+	case strings.Contains(host, ":"):
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("http://%s:%d/?token=%s", host, info.Port, info.Token)
 }
 
 // WriteRuntime records the running agent's address at the platform runtime
@@ -60,11 +79,6 @@ func LiveRuntime() *RuntimeInfo {
 		return nil
 	}
 	return info
-}
-
-// PanelURL builds the one-time panel URL carrying the per-session token.
-func PanelURL(port int, token string) string {
-	return fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, token)
 }
 
 func writeRuntimeFile(path string, info RuntimeInfo) error {

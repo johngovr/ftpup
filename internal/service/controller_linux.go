@@ -15,7 +15,7 @@ import (
 
 // ServiceUnit is the system systemd unit of the daemon on Linux. Process-level
 // control targets the system instance, matching deploy/ftpup.service.
-const ServiceUnit = "ftpup.service"
+const ServiceUnit = Name + ".service"
 
 // systemctlTimeout bounds a single systemctl invocation so a polkit prompt or a
 // stuck manager cannot hang the panel.
