@@ -1,6 +1,6 @@
 # Spec: 桌面面板（Web UI）与守护进程控制
 
-- 状态: ready-for-agent
+- 状态: implemented（M1–M6 全部交付于分支 `ui`；真机/桌面手工冒烟待人工）
 - 日期: 2026-12-18
 - 关联: `.scratch/notify-and-history/spec.md`、`docs/adr/0004-desktop-notifications-and-history-queries.md`、`docs/adr/0005-desktop-panel-and-control-channel.md`
 - 分支: `ui`
