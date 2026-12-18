@@ -2,7 +2,8 @@
 
 ## Status
 
-accepted
+accepted（其中 Considered Options 的「常驻托盘 GUI 或第三方 toast 库」一项已被
+[ADR-0005](./0005-desktop-panel-and-control-channel.md) 取代；其余决策仍然有效）
 
 ## Context
 
@@ -70,7 +71,7 @@ accepted
 - **daemon 直接弹 toast**：实现最简单，但服务模式（session 0）对用户不可见，且前台与
   服务行为不一致；放弃。
 - **常驻托盘 GUI 或第三方 toast 库**：需要托盘图标/新依赖或 cgo 风险，超出当前需求；
-  放弃。
+  放弃。**（已被 ADR-0005 取代：在零 cgo 约束下采用 Web 面板 + `gogpu/systray` 重开此决策。）**
 - **独立 spool 文件代替 notification 表**：隔离性好，但需自建轮转、并发与清理，且
   无法复用已有 SQLite 路径解析；放弃。
 - **历史查询复用 `state.Load`**：会执行建表/迁移，违反只读与缺库明确报错的要求；放弃。

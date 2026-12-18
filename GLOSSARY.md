@@ -31,6 +31,11 @@ ftpup 领域术语（与 spec 第 3 节同步）。
 | opportunistic TLS / explicit-if-available | `protocol=ftp` 时的尽力加密模式：优先显式 `AUTH TLS`，仅当服务器以 5xx 拒绝时回退明文；`ftps` 不属于此模式，仍强制加密。 |
 | 缓存连接失效 | FTP 操作遇到连接级错误（broken pipe/reset/EOF）时丢弃缓存的控制连接，下一次操作自动重连，避免在死连接上反复失败。 |
 | notification event / 通知事件 | daemon 产生的待显示通知记录，分单文件完成（file）与批次汇总（batch）两类；持久化后由通知代理显示。 |
-| notify agent / 通知代理 | 运行在交互用户会话中的进程（`ftpup notify`），轮询通知事件并显示桌面通知：Windows 用 PowerShell toast（右下角），Linux 用 `notify-send` 调 freedesktop 通知服务（GNOME 顶部居中）；服务模式位于 session 0 / 无会话总线，daemon 自身不能显示 UI。 |
+| desktop agent / 桌面代理 | 运行在交互用户会话中的常驻进程（`ftpup agent`），承载桌面通知显示、Web 面板、系统托盘与控制客户端；取代并扩展原 notify agent。服务模式位于 session 0 / 无会话总线，daemon 自身不能显示 UI。 |
 | transferred bytes / 传输量 | 统计口径：状态为 `ok` 或 `overwritten` 的记录 `size` 之和；`skipped_*` 与 `failed` 不计入。 |
 | stats window / 统计窗口 | `ftpup stats` 的统计范围；`-days N` 表示含今天在内的 N 个自然日，按配置时区切分。 |
+| panel / 面板 | 桌面代理提供的本地 Web 界面：只读展示上传历史、每日统计与最近通知，并提供功能级与进程级控制入口。 |
+| control channel / 控制通道 | daemon 与桌面代理之间的本机通信通道，用于功能级控制（暂停 / 恢复 / 立即重试 / 立即上报 / 状态查询）；由操作系统按用户隔离。 |
+| functional control / 功能级控制 | 通过控制通道作用于运行中 daemon 行为的控制（暂停 / 恢复 / 重试 / 立即上报 / 状态），不改变进程本身。 |
+| process control / 进程级控制 | 对守护进程服务生命周期的操作（启动 / 停止 / 重启），经平台服务管理器（Windows SCM / systemd）执行。 |
+| tray / 托盘 | 桌面代理提供的系统托盘图标及其菜单（打开面板 / 暂停 / 恢复 / 打开日志目录 / 退出）。 |
