@@ -73,6 +73,10 @@ type Scanner struct {
 	mu        sync.Mutex
 	files     map[string]*entry
 	firstScan bool
+
+	// nudge asks Run to scan immediately. It is buffered so ScanNow never
+	// blocks, and a burst of requests collapses into one extra scan.
+	nudge chan struct{}
 }
 
 func New(cfg Config, clock Clock, log Logger) *Scanner {
@@ -85,6 +89,16 @@ func New(cfg Config, clock Clock, log Logger) *Scanner {
 		log:       log,
 		files:     make(map[string]*entry),
 		firstScan: true,
+		nudge:     make(chan struct{}, 1),
+	}
+}
+
+// ScanNow asks Run to scan immediately instead of waiting for the next
+// interval. It never blocks: a request already queued absorbs this one.
+func (s *Scanner) ScanNow() {
+	select {
+	case s.nudge <- struct{}{}:
+	default:
 	}
 }
 
@@ -279,6 +293,7 @@ func (s *Scanner) Run(ctx context.Context, out chan<- string) error {
 			return nil
 		case <-ticker.C:
 		case <-events:
+		case <-s.nudge:
 		}
 		s.emit(ctx, out, s.Scan(s.clock.Now()))
 	}

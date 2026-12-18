@@ -114,3 +114,21 @@ th { color: var(--muted); font-weight: 600; }
   border-radius: 6px;
   overflow: auto;
 }
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.controls button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+#control-note { color: var(--muted); min-height: 1.2em; margin: 0 0 0.5rem; }
+
+.control-result {
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin: 0;
+}

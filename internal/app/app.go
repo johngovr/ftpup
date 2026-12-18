@@ -72,10 +72,27 @@ type App struct {
 	clock   Clock
 	scan    *scanner.Scanner
 
+	// control carries functional-control commands from other goroutines into
+	// the Run loop, which owns the accept/pause decision. It is buffered so a
+	// caller never blocks on a full queue.
+	control chan command
+
 	mu            sync.Mutex
 	warnings      []string
 	lastDeleteTry map[string]time.Time
+	running       bool
+	paused        bool
 }
+
+// command is a functional-control instruction delivered to the Run loop.
+type command int
+
+const (
+	commandPause command = iota
+	commandResume
+	commandRetryNow
+	commandFlushNow
+)
 
 func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail Mailer, log Logger) *App {
 	a := &App{
@@ -86,6 +103,7 @@ func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail 
 		log:           log,
 		clock:         realClock{loc: cfg.General.Location},
 		lastDeleteTry: make(map[string]time.Time),
+		control:       make(chan command, 8),
 	}
 	a.scan = scanner.New(scanner.Config{
 		Dirs:              cfg.Watch.Roots(),
@@ -115,6 +133,76 @@ func (a *App) SetClock(c Clock) { a.clock = c }
 // Scanner exposes the scanner for tests and rearming.
 func (a *App) Scanner() *scanner.Scanner { return a.scan }
 
+// Pause stops the daemon from accepting new uploads. Uploads already in flight
+// finish; nothing is aborted mid-transfer, so a pause leaves no half-written
+// upload or orphan temporary file behind. It matches the SIGTERM shutdown
+// semantics for in-flight work.
+func (a *App) Pause() error { return a.enqueue(commandPause) }
+
+// Resume restarts accepting new uploads after a Pause.
+func (a *App) Resume() error { return a.enqueue(commandResume) }
+
+// RetryNow asks the daemon to scan for eligible files immediately instead of
+// waiting for the next scan interval.
+func (a *App) RetryNow() error { return a.enqueue(commandRetryNow) }
+
+// FlushNow sends the pending report batch immediately, like an early idle
+// flush. It never drops pending results.
+func (a *App) FlushNow() error { return a.enqueue(commandFlushNow) }
+
+// Paused reports whether the daemon is currently accepting new uploads.
+func (a *App) Paused() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.paused
+}
+
+func (a *App) setPaused(v bool) {
+	a.mu.Lock()
+	a.paused = v
+	a.mu.Unlock()
+}
+
+// handleCommand applies one functional-control command. It runs on the Run
+// loop, so it can safely call flush, which touches the loop's report state.
+func (a *App) handleCommand(cmd command, flush func()) {
+	switch cmd {
+	case commandPause:
+		if !a.Paused() {
+			a.setPaused(true)
+			a.log.Infof("transfers paused; in-flight uploads will finish")
+		}
+	case commandResume:
+		if a.Paused() {
+			a.setPaused(false)
+			a.log.Infof("transfers resumed")
+		}
+	case commandRetryNow:
+		a.log.Debugf("control retry-now: scanning immediately")
+		a.scan.ScanNow()
+	case commandFlushNow:
+		a.log.Debugf("control flush-now: flushing the pending report")
+		flush()
+	}
+}
+
+// enqueue hands a control command to the Run loop. It reports an error when
+// the daemon is not running rather than pretending the command was applied.
+func (a *App) enqueue(cmd command) error {
+	a.mu.Lock()
+	running := a.running
+	a.mu.Unlock()
+	if !running {
+		return errors.New("daemon is not running")
+	}
+	select {
+	case a.control <- cmd:
+		return nil
+	default:
+		return errors.New("control queue is full")
+	}
+}
+
 type result struct {
 	path       string
 	item       state.ReportItem
@@ -126,6 +214,16 @@ type result struct {
 // Run starts the daemon and blocks until ctx is cancelled.
 func (a *App) Run(ctx context.Context) error {
 	a.recover()
+
+	a.mu.Lock()
+	a.running = true
+	a.paused = false
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.running = false
+		a.mu.Unlock()
+	}()
 
 	hardCtx, hardCancel := context.WithCancel(context.Background())
 	defer hardCancel()
@@ -230,10 +328,19 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	for !shutdown {
+		// While paused the accept case is disabled entirely, so the scanner's
+		// emit blocks in its own goroutine and no eligible file is lost: it is
+		// delivered as soon as the daemon resumes.
+		var eligibleCh chan string
+		if !a.Paused() {
+			eligibleCh = eligible
+		}
 		select {
 		case <-ctx.Done():
 			shutdown = true
-		case p := <-eligible:
+		case cmd := <-a.control:
+			a.handleCommand(cmd, triggerMail)
+		case p := <-eligibleCh:
 			if inflight[p] {
 				continue
 			}

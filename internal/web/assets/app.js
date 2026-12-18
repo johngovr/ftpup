@@ -129,6 +129,53 @@ async function loadStatus() {
   document.getElementById("status-body").textContent = JSON.stringify(data, null, 2);
 }
 
+// sendControl POSTs a functional-control command. The panel never sends one
+// without the run's token; the server enforces the token and same origin.
+async function sendControl(cmd) {
+  const res = await fetch("/api/control", {
+    method: "POST",
+    headers: { "X-FTPUP-Token": TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ cmd }),
+  });
+  const data = await res.json().catch(() => ({}));
+  return {
+    ok: res.ok && data.ok !== false,
+    message: data.message || data.error || ("HTTP " + res.status),
+  };
+}
+
+// loadControl greys the buttons out when the daemon's control channel is
+// disabled and shows why.
+async function loadControl() {
+  const data = await api("/api/status");
+  const control = data.control || {};
+  for (const button of document.querySelectorAll("#control .controls button")) {
+    button.disabled = !control.available;
+  }
+  document.getElementById("control-note").textContent =
+    control.available ? "" : (control.reason || "控制通道不可用");
+}
+
+async function runControl(cmd, label) {
+  const target = document.getElementById("control-result");
+  try {
+    const result = await sendControl(cmd);
+    target.textContent = label + "：" + (result.ok ? "成功" : "失败") + " - " + result.message;
+  } catch (err) {
+    target.textContent = label + "：错误 - " + err.message;
+  }
+}
+
+const CONTROL_BUTTONS = [
+  ["control-pause", "pause", "暂停"],
+  ["control-resume", "resume", "恢复"],
+  ["control-retry", "retry-now", "立即重试"],
+  ["control-flush", "flush-now", "立即上报批次"],
+];
+for (const [id, cmd, label] of CONTROL_BUTTONS) {
+  document.getElementById(id).addEventListener("click", () => runControl(cmd, label));
+}
+
 function activate(tab) {
   for (const section of document.querySelectorAll(".tab")) {
     section.classList.toggle("hidden", section.id !== tab);
@@ -167,3 +214,4 @@ loadHistory().catch(showError);
 loadStats().catch(showError);
 loadNotifications().catch(showError);
 loadStatus().catch(showError);
+loadControl().catch(showError);

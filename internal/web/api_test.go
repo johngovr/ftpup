@@ -276,7 +276,8 @@ type statusBody struct {
 	Version string `json:"version"`
 	PID     int    `json:"pid"`
 	Control struct {
-		Available bool `json:"available"`
+		Available bool   `json:"available"`
+		Reason    string `json:"reason"`
 	} `json:"control"`
 }
 
@@ -291,8 +292,9 @@ func TestStatusEndpoint(t *testing.T) {
 	if body.Version != "test" || body.PID != os.Getpid() {
 		t.Fatalf("status = %+v", body)
 	}
+	// A panel built without a control client reports control as unavailable.
 	if body.Control.Available {
-		t.Fatalf("control must report unavailable before M3")
+		t.Fatal("control must report unavailable without a control client")
 	}
 }
 

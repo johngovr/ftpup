@@ -98,6 +98,19 @@ func writeFile(t *testing.T, path, data string) os.FileInfo {
 	return info
 }
 
+// waitFor polls cond until it holds or the timeout expires.
+func waitFor(t *testing.T, cond func() bool, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("condition not met within timeout")
+}
+
 func TestProcessUploadAndDelayedDelete(t *testing.T) {
 	dir := testutil.TempDir(t)
 	watch := filepath.Join(dir, "inbox")
@@ -543,6 +556,125 @@ func TestRemotePathMultiRoot(t *testing.T) {
 	// A file outside every root falls back to its base name.
 	if got := a.remotePath(filepath.Join(dir, "other", "c.txt")); got != "/upload/c.txt" {
 		t.Fatalf("outside path = %s", got)
+	}
+}
+
+// startRun starts the daemon in a goroutine and returns a stop function that
+// cancels it and fails the test if it does not stop.
+func startRun(t *testing.T, a *App) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	return func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Run did not stop")
+		}
+	}
+}
+
+// TestRunPauseStopsNewUploadsAndResumeContinues locks the functional-control
+// pause semantics end to end: while paused no new upload starts, and resuming
+// resumes work. In-flight uploads are never aborted by a pause.
+func TestRunPauseStopsNewUploadsAndResumeContinues(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Delete.AfterUpload = config.Duration(time.Hour)
+	cfg.Report.BatchSize = 100
+	cfg.General.LogFile = filepath.Join(dir, "ftpup.log")
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+
+	writeFile(t, filepath.Join(watch, "a.txt"), "one")
+	stop := startRun(t, a)
+	defer stop()
+
+	waitFor(t, func() bool { return fs.UploadCount() >= 1 }, 15*time.Second)
+
+	if err := a.Pause(); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	waitFor(t, func() bool { return a.Paused() }, 5*time.Second)
+
+	// A file that appears while paused must wait for resume.
+	writeFile(t, filepath.Join(watch, "b.txt"), "two")
+	time.Sleep(3 * time.Second)
+	if got := fs.UploadCount(); got != 1 {
+		t.Fatalf("uploads while paused = %d, want 1", got)
+	}
+
+	if err := a.Resume(); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	waitFor(t, func() bool { return fs.UploadCount() >= 2 }, 15*time.Second)
+	if a.Paused() {
+		t.Fatal("Paused() = true after Resume()")
+	}
+}
+
+// TestFlushNowSendsPendingBatch locks the flush-now semantics: a batch below
+// batch_size and idle_flush is sent on demand without dropping its results.
+func TestFlushNowSendsPendingBatch(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Watch.ScanIntervalSeconds = 1
+	cfg.Watch.StabilitySeconds = 1
+	cfg.Delete.AfterUpload = config.Duration(time.Hour)
+	cfg.Report.BatchSize = 100
+	cfg.Report.IdleFlush = config.Duration(time.Hour)
+	cfg.General.LogFile = filepath.Join(dir, "ftpup.log")
+	fs := uploader.NewFakeFS()
+	a, _, mail := newTestApp(t, cfg, fs)
+
+	writeFile(t, filepath.Join(watch, "a.txt"), "hello")
+	stop := startRun(t, a)
+	defer stop()
+
+	waitFor(t, func() bool { return fs.UploadCount() >= 1 }, 15*time.Second)
+	waitFor(t, func() bool { return a.pendingReportLen() >= 1 }, 10*time.Second)
+
+	if err := a.RetryNow(); err != nil {
+		t.Fatalf("RetryNow while running: %v", err)
+	}
+	if mail.count() != 0 {
+		t.Fatal("batch was sent before an explicit flush")
+	}
+
+	if err := a.FlushNow(); err != nil {
+		t.Fatalf("FlushNow: %v", err)
+	}
+	waitFor(t, func() bool { return mail.count() >= 1 }, 10*time.Second)
+}
+
+// TestControlCommandsRequireRunningDaemon keeps control from pretending to
+// work when the daemon is not serving.
+func TestControlCommandsRequireRunningDaemon(t *testing.T) {
+	dir := testutil.TempDir(t)
+	cfg := testConfig(t, filepath.Join(dir, "inbox"), filepath.Join(dir, "failed"))
+	a, _, _ := newTestApp(t, cfg, uploader.NewFakeFS())
+
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"pause", a.Pause},
+		{"resume", a.Resume},
+		{"retry-now", a.RetryNow},
+		{"flush-now", a.FlushNow},
+	} {
+		if err := tc.call(); err == nil {
+			t.Errorf("%s: expected an error while the daemon is not running", tc.name)
+		}
 	}
 }
 

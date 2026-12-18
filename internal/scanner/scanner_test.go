@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -169,6 +170,37 @@ func TestRearm(t *testing.T) {
 	s.Rearm(f)
 	if got := s.Scan(base.Add(3 * time.Second)); len(got) != 1 {
 		t.Fatalf("expected re-armed file: %v", got)
+	}
+}
+
+// TestRunScanNowScansImmediately locks the retry-now seam: with the polling
+// interval set to an hour and fsnotify disabled, only ScanNow can surface an
+// eligible file.
+func TestRunScanNowScansImmediately(t *testing.T) {
+	dir := testutil.TempDir(t)
+	base := time.Now()
+	s := New(Config{
+		Dir: dir, Recursive: true, Stability: time.Second,
+		ScanInterval: time.Hour, IncludeExisting: true, UseFSNotify: false,
+	}, &fakeClock{t: base.Add(2 * time.Second)}, logging.NewForTest(logging.Error))
+
+	out := make(chan string, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = s.Run(ctx, out) }()
+
+	// Let the initial scan settle; the directory is still empty.
+	time.Sleep(100 * time.Millisecond)
+	write(t, filepath.Join(dir, "a.txt"), "x", base.Add(-time.Minute))
+
+	s.ScanNow()
+	select {
+	case p := <-out:
+		if filepath.Base(p) != "a.txt" {
+			t.Fatalf("unexpected eligible file %s", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ScanNow did not trigger an immediate scan")
 	}
 }
 

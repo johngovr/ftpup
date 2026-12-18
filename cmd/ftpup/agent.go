@@ -11,6 +11,7 @@ import (
 
 	"github.com/johngovr/ftpup/internal/agent"
 	"github.com/johngovr/ftpup/internal/config"
+	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/logging"
 	"github.com/johngovr/ftpup/internal/notify"
 	"github.com/johngovr/ftpup/internal/state"
@@ -102,6 +103,13 @@ func cmdAgent(args []string) int {
 		return exitInit
 	}
 
+	// Wire the control client only when the daemon is configured to listen;
+	// otherwise the panel reports control unavailable and greys its buttons.
+	var ctrl web.ControlClient
+	if cfg.Control.Enabled {
+		ctrl = control.NewClient()
+	}
+
 	a, err := agent.New(agent.Options{
 		Store:             pollStore,
 		Query:             queryStore,
@@ -116,6 +124,7 @@ func cmdAgent(args []string) int {
 		Tray:              cfg.UI.Enabled && cfg.UI.Tray,
 		AutoOpen:          cfg.UI.Enabled && cfg.UI.OpenBrowser,
 		LogDir:            filepath.Dir(cfg.General.LogFile),
+		Control:           ctrl,
 	})
 	if err != nil {
 		log.Errorf("start agent: %v", err)

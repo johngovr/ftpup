@@ -4,13 +4,37 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/testutil"
 	"github.com/johngovr/ftpup/internal/tray"
 	"github.com/johngovr/ftpup/internal/web"
 )
+
+// fakeControl records the functional-control commands the agent forwards.
+type fakeControl struct {
+	mu   sync.Mutex
+	got  []control.Command
+	resp control.Response
+	err  error
+}
+
+func (f *fakeControl) Do(_ context.Context, cmd control.Command) (control.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.got = append(f.got, cmd)
+	return f.resp, f.err
+}
+
+func (f *fakeControl) commands() []control.Command {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]control.Command(nil), f.got...)
+}
 
 func newActionAgent(t *testing.T, opts Options) *Agent {
 	t.Helper()
@@ -41,10 +65,10 @@ func TestTrayActions(t *testing.T) {
 	quitCalled := false
 	acts := a.actions(func() { quitCalled = true })
 
-	// Pause and Resume stay disabled placeholders until the control channel
-	// lands (ticket 03).
+	// Without a control client the functional-control actions stay disabled
+	// placeholders (control.enabled = false).
 	if acts.Pause != nil || acts.Resume != nil {
-		t.Fatal("pause/resume must stay placeholders until the control channel lands")
+		t.Fatal("pause/resume must stay placeholders without a control client")
 	}
 
 	acts.Quit()
@@ -60,6 +84,23 @@ func TestTrayActions(t *testing.T) {
 	acts.OpenLogs()
 	if openedPath != "/logs" {
 		t.Fatalf("OpenLogs opened %q", openedPath)
+	}
+}
+
+func TestTrayControlWired(t *testing.T) {
+	fake := &fakeControl{resp: control.Response{OK: true, Message: "ok", Data: map[string]any{}}}
+	a := newActionAgent(t, Options{Control: fake})
+
+	acts := a.actions(func() {})
+	if acts.Pause == nil || acts.Resume == nil {
+		t.Fatal("pause/resume must be wired when a control client is present")
+	}
+	acts.Pause()
+	acts.Resume()
+
+	want := []control.Command{control.Pause, control.Resume}
+	if got := fake.commands(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("forwarded = %v, want %v", got, want)
 	}
 }
 

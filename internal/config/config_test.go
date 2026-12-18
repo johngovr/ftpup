@@ -397,6 +397,32 @@ func TestUIConfigOverrides(t *testing.T) {
 	}
 }
 
+func TestControlConfigDefaultsAndOverrides(t *testing.T) {
+	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+
+	cfg, err := Load(writeConfig(t, base))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Control.Enabled {
+		t.Fatal("control.enabled defaults to true")
+	}
+
+	off := base + "\n[control]\nenabled = false\n"
+	cfg, err = Load(writeConfig(t, off))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Control.Enabled {
+		t.Fatal("control.enabled override not applied")
+	}
+
+	if _, err := Load(writeConfig(t, base+"\n[control]\nbogus = 1\n")); err == nil ||
+		!strings.Contains(err.Error(), "unknown config field") {
+		t.Fatalf("unknown control field must be rejected, got %v", err)
+	}
+}
+
 func TestUIConfigValidationErrors(t *testing.T) {
 	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
 	cases := []struct {

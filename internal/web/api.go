@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/state"
 )
 
@@ -29,6 +31,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /api/notifications", s.handleNotifications)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("POST /api/control", s.handleControl)
 	mux.HandleFunc("GET /api/", http.NotFound)
 	mux.Handle("GET /", staticHandler())
 	return s.security(mux)
@@ -176,7 +179,19 @@ func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 type controlStatus struct {
-	Available bool `json:"available"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// controlDisabledMessage explains why the panel's functional-control buttons
+// are greyed out.
+const controlDisabledMessage = "控制通道已关闭 (control.enabled = false)"
+
+// ControlClient forwards a functional-control command to the daemon's local
+// control channel. When the panel has no client, control is disabled and the
+// UI greys its buttons out with a reason.
+type ControlClient interface {
+	Do(ctx context.Context, cmd control.Command) (control.Response, error)
 }
 
 type statusResponse struct {
@@ -190,16 +205,48 @@ type statusResponse struct {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	now := s.opts.Now()
+	ctrl := controlStatus{Available: s.opts.Control != nil}
+	if !ctrl.Available {
+		ctrl.Reason = controlDisabledMessage
+	}
 	writeJSON(w, http.StatusOK, statusResponse{
 		Version:       s.opts.Version,
 		PID:           os.Getpid(),
 		StartedAt:     s.startedAt,
 		UptimeSeconds: int64(now.Sub(s.startedAt).Seconds()),
 		Listen:        s.boundAddr(),
-		// Functional control arrives with the control channel (M3); until then
-		// the panel reports it as unavailable rather than pretending.
-		Control: controlStatus{Available: false},
+		Control:       ctrl,
 	})
+}
+
+// handleControl forwards a functional-control command from the panel to the
+// daemon. It is POST-only (the route pattern enforces that), requires the run's
+// token and a same-origin request (both enforced by security), and never lets a
+// channel failure touch uploads, deletes or batch delivery.
+func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Control == nil {
+		writeError(w, http.StatusServiceUnavailable, controlDisabledMessage)
+		return
+	}
+	var req struct {
+		Cmd string `json:"cmd"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid control request")
+		return
+	}
+	cmd, ok := control.ParseCommand(req.Cmd)
+	if !ok {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown control command %q", req.Cmd))
+		return
+	}
+	resp, err := s.opts.Control.Do(r.Context(), cmd)
+	if err != nil {
+		s.logf().Warnf("panel control %s: %v", cmd, err)
+		writeError(w, http.StatusBadGateway, "control channel unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func intParam(q url.Values, name string, def, min, max int) (int, error) {

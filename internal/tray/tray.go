@@ -25,10 +25,10 @@ type Logger interface {
 type Actions struct {
 	// OpenPanel opens the read-only panel in the default browser.
 	OpenPanel func()
-	// Pause stops accepting new uploads. It stays a disabled placeholder until
-	// the local control channel lands.
+	// Pause stops accepting new uploads. It stays a disabled placeholder when
+	// the agent has no local control channel.
 	Pause func()
-	// Resume restarts accepting new uploads. Placeholder like Pause.
+	// Resume restarts accepting new uploads after a pause.
 	Resume func()
 	// OpenLogs reveals the log directory in the desktop's file manager.
 	OpenLogs func()
@@ -77,8 +77,8 @@ func (t *Tray) Close() {
 	t.closeOnce.Do(func() { t.backend.remove() })
 }
 
-// buildMenu wires the tray menu. A nil action disables its item; Pause and
-// Resume are expected to be nil until the control channel is delivered.
+// buildMenu wires the tray menu. A nil action disables its item, so Pause and
+// Resume are disabled only when the agent has no control channel.
 func buildMenu(m menu, a Actions) {
 	addAction(m, "打开面板", a.OpenPanel)
 	addAction(m, "暂停", a.Pause)

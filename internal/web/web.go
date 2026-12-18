@@ -35,6 +35,10 @@ type Options struct {
 	Listen   string
 	Log      Logger
 	Now      func() time.Time
+	// Control, when set, forwards functional-control commands to the daemon's
+	// local control channel. When nil the panel reports control unavailable
+	// and disables its control buttons.
+	Control ControlClient
 	// OnReady, when set, is called with the bound port once the panel is
 	// listening and has published its runtime file.
 	OnReady func(port int)

@@ -76,6 +76,9 @@ listen       = "127.0.0.1:0"   # 面板监听地址；必须回环，0 = 随机�
 open_browser = true            # 启动代理时自动在浏览器打开面板
 tray         = true            # 系统托盘图标；无托盘宿主时自动降级
 
+[control]
+enabled = true                 # daemon 本地控制通道（暂停/恢复/立即重试/立即上报）；false = 面板控制按钮置灰
+
 # 仅 report.delivery = "email" 时需要；delivery = "log" 时可整段删除。
 [smtp]
 host           = "smtp.example.com"

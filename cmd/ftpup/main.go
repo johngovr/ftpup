@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/johngovr/ftpup/internal/app"
 	"github.com/johngovr/ftpup/internal/config"
+	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/logging"
 	"github.com/johngovr/ftpup/internal/mailer"
 	"github.com/johngovr/ftpup/internal/service"
@@ -164,7 +166,28 @@ func cmdRun(args []string) int {
 	}
 	a := app.New(cfg, store, uploader.NewFactory(cfg.Remote, secrets, log), mail, log)
 	err = service.Run(service.Name, func(ctx context.Context) error {
-		return a.Run(ctx)
+		if !cfg.Control.Enabled {
+			return a.Run(ctx)
+		}
+		// Run the local control channel alongside the daemon. It stops with
+		// the daemon and never affects uploads, deletes or batch delivery: a
+		// control failure is logged and reported to the caller only.
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		srv := control.NewServer(a, log)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := srv.Serve(cctx); err != nil {
+				log.Errorf("control channel stopped: %v", err)
+			}
+		}()
+
+		runErr := a.Run(ctx)
+		cancel()
+		wg.Wait()
+		return runErr
 	})
 	if err != nil {
 		log.Errorf("run: %v", err)

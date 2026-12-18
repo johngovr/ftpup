@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/notify"
 	"github.com/johngovr/ftpup/internal/state"
 	"github.com/johngovr/ftpup/internal/tray"
@@ -37,6 +38,11 @@ type Options struct {
 	AutoOpen bool
 	// LogDir is revealed by the tray's "open log directory" item.
 	LogDir string
+
+	// Control forwards functional-control commands to the daemon's local
+	// control channel. When nil the panel reports control unavailable and the
+	// tray's pause/resume items stay disabled.
+	Control web.ControlClient
 
 	// OpenURL opens a URL in the desktop's default browser. It is a seam for
 	// tests and defaults to web.OpenBrowser.
@@ -82,6 +88,7 @@ func New(opts Options) (*Agent, error) {
 		Version:  opts.Version,
 		Listen:   opts.Listen,
 		Log:      opts.Log,
+		Control:  opts.Control,
 	}
 	if opts.AutoOpen {
 		webOpts.OnReady = func(port int) {
@@ -156,12 +163,37 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 // actions builds the tray menu actions. quit stops the agent; Pause and Resume
-// stay nil placeholders until the control channel lands (ticket 03).
+// are wired to the control channel when one is configured, and stay disabled
+// placeholders otherwise.
 func (a *Agent) actions(quit func()) tray.Actions {
-	return tray.Actions{
+	act := tray.Actions{
 		OpenPanel: a.openPanel,
 		OpenLogs:  a.openLogs,
 		Quit:      quit,
+	}
+	if a.opts.Control != nil {
+		act.Pause = func() { a.control(control.Pause) }
+		act.Resume = func() { a.control(control.Resume) }
+	}
+	return act
+}
+
+// controlTimeout bounds a tray-triggered control command.
+const controlTimeout = 5 * time.Second
+
+// control forwards one functional-control command and logs the outcome. A
+// channel failure is only logged; it never stops the agent.
+func (a *Agent) control(cmd control.Command) {
+	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
+	defer cancel()
+	resp, err := a.opts.Control.Do(ctx, cmd)
+	switch {
+	case err != nil:
+		a.log.Warnf("control %s: %v", cmd, err)
+	case !resp.OK:
+		a.log.Warnf("control %s: %s", cmd, resp.Message)
+	default:
+		a.log.Infof("control %s: %s", cmd, resp.Message)
 	}
 }
 

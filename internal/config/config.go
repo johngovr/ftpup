@@ -44,6 +44,7 @@ type Config struct {
 	History History `toml:"history"`
 	Notify  Notify  `toml:"notify"`
 	UI      UI      `toml:"ui"`
+	Control Control `toml:"control"`
 	SMTP    SMTP    `toml:"smtp"`
 
 	// Dir is the directory containing the config file. Relative paths are
@@ -229,6 +230,14 @@ type UI struct {
 	Tray bool `toml:"tray"`
 }
 
+// Control configures the daemon's local control channel.
+type Control struct {
+	// Enabled makes the daemon listen on the per-user local control channel
+	// (a unix socket on Linux, a named pipe on Windows). When false the daemon
+	// does not listen and the panel disables its functional-control buttons.
+	Enabled bool `toml:"enabled"`
+}
+
 type SMTP struct {
 	Host          string   `toml:"host"`
 	Port          int      `toml:"port"`
@@ -317,6 +326,9 @@ func Defaults() *Config {
 			Listen:      DefaultUIListen,
 			OpenBrowser: true,
 			Tray:        true,
+		},
+		Control: Control{
+			Enabled: true,
 		},
 		SMTP: SMTP{
 			Port:          587,
