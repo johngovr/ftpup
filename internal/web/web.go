@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/service"
 	"github.com/johngovr/ftpup/internal/state"
 )
 
@@ -39,6 +40,10 @@ type Options struct {
 	// local control channel. When nil the panel reports control unavailable
 	// and disables its control buttons.
 	Control ControlClient
+	// Service, when set, performs process-level control (start/stop) of the
+	// daemon service. When nil the panel reports process control unavailable
+	// and disables its service buttons.
+	Service service.Controller
 	// OnReady, when set, is called with the bound port once the panel is
 	// listening and has published its runtime file.
 	OnReady func(port int)

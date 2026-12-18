@@ -74,14 +74,24 @@
     </section>
 
     <section id="control" class="tab hidden">
+      <h2>功能级控制（作用于运行中的守护进程）</h2>
       <div class="controls">
-        <button id="control-pause" type="button">暂停</button>
-        <button id="control-resume" type="button">恢复</button>
+        <button id="control-pause" type="button">暂停上传</button>
+        <button id="control-resume" type="button">恢复上传</button>
         <button id="control-retry" type="button">立即重试</button>
         <button id="control-flush" type="button">立即上报批次</button>
       </div>
       <p id="control-note"></p>
       <p id="control-result" class="control-result">尚无指令</p>
+
+      <h2>进程级控制（启动 / 停止守护进程服务）</h2>
+      <p id="service-state">服务状态：加载中…</p>
+      <div class="controls">
+        <button id="service-start" type="button">启动服务</button>
+        <button id="service-stop" type="button">停止服务</button>
+      </div>
+      <p id="service-note"></p>
+      <p id="service-result" class="control-result">尚无操作</p>
     </section>
 
     <section id="status" class="tab hidden">

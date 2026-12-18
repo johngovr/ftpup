@@ -167,14 +167,49 @@ async function runControl(cmd, label) {
 }
 
 const CONTROL_BUTTONS = [
-  ["control-pause", "pause", "暂停"],
-  ["control-resume", "resume", "恢复"],
+  ["control-pause", "pause", "暂停上传"],
+  ["control-resume", "resume", "恢复上传"],
   ["control-retry", "retry-now", "立即重试"],
   ["control-flush", "flush-now", "立即上报批次"],
 ];
 for (const [id, cmd, label] of CONTROL_BUTTONS) {
   document.getElementById(id).addEventListener("click", () => runControl(cmd, label));
 }
+
+// loadService reads the daemon service's process-level state and greys the
+// start/stop buttons out with a reason when this process may not control it.
+async function loadService() {
+  const data = await api("/api/service");
+  const labels = { running: "运行中", stopped: "已停止", unknown: "未知" };
+  document.getElementById("service-state").textContent =
+    "服务状态：" + (labels[data.state] || data.state);
+  for (const id of ["service-start", "service-stop"]) {
+    document.getElementById(id).disabled = !data.controllable;
+  }
+  document.getElementById("service-note").textContent =
+    data.controllable ? "" : (data.reason || "进程级控制不可用");
+}
+
+async function runService(action, label) {
+  const target = document.getElementById("service-result");
+  try {
+    const res = await fetch("/api/service", {
+      method: "POST",
+      headers: { "X-FTPUP-Token": TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    const data = await res.json().catch(() => ({}));
+    const ok = res.ok && data.ok !== false;
+    target.textContent = label + "：" + (ok ? "成功" : "失败") + " - " +
+      (data.message || data.error || ("HTTP " + res.status));
+    if (ok) await loadService();
+  } catch (err) {
+    target.textContent = label + "：错误 - " + err.message;
+  }
+}
+
+document.getElementById("service-start").addEventListener("click", () => runService("start", "启动服务"));
+document.getElementById("service-stop").addEventListener("click", () => runService("stop", "停止服务"));
 
 function activate(tab) {
   for (const section of document.querySelectorAll(".tab")) {
@@ -215,3 +250,4 @@ loadStats().catch(showError);
 loadNotifications().catch(showError);
 loadStatus().catch(showError);
 loadControl().catch(showError);
+loadService().catch(showError);

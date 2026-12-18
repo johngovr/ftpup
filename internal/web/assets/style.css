@@ -124,7 +124,11 @@ th { color: var(--muted); font-weight: 600; }
 
 .controls button:disabled { opacity: 0.5; cursor: not-allowed; }
 
-#control-note { color: var(--muted); min-height: 1.2em; margin: 0 0 0.5rem; }
+h2 { font-size: 0.95rem; color: var(--muted); margin: 1.25rem 0 0.6rem; }
+#control h2:first-child { margin-top: 0; }
+
+#control-note, #service-note { color: var(--muted); min-height: 1.2em; margin: 0 0 0.5rem; }
+#service-state { margin: 0 0 0.6rem; }
 
 .control-result {
   padding: 0.6rem 0.8rem;

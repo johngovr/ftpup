@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/johngovr/ftpup/internal/control"
+	"github.com/johngovr/ftpup/internal/service"
 	"github.com/johngovr/ftpup/internal/state"
 )
 
@@ -32,6 +33,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/notifications", s.handleNotifications)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("POST /api/control", s.handleControl)
+	mux.HandleFunc("GET /api/service", s.handleService)
+	mux.HandleFunc("POST /api/service", s.handleServiceAction)
 	mux.HandleFunc("GET /api/", http.NotFound)
 	mux.Handle("GET /", staticHandler())
 	return s.security(mux)
@@ -247,6 +250,68 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// serviceUnavailableMessage explains why the panel's process-control buttons
+// are greyed out when no controller is wired at all.
+const serviceUnavailableMessage = "进程级控制不可用"
+
+// handleService reports the daemon service's process-level state and whether
+// this process may control it. It always succeeds: a missing controller, an
+// unsupported platform or a missing privilege is reported through the
+// controllable flag and reason, so the panel can grey its buttons out.
+func (s *Server) handleService(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Service == nil {
+		writeJSON(w, http.StatusOK, service.Status{
+			State:        service.StateUnknown,
+			Controllable: false,
+			Reason:       serviceUnavailableMessage,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.Service.Status(r.Context()))
+}
+
+// handleServiceAction performs one process-level action (start/stop). It is
+// POST-only, requires the run's token and a same-origin request (both enforced
+// by security), and refuses with an explicit status when the process lacks the
+// privilege instead of letting the action fail silently in the background.
+func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Service == nil {
+		writeError(w, http.StatusServiceUnavailable, serviceUnavailableMessage)
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid service request")
+		return
+	}
+
+	var run func(context.Context) error
+	switch req.Action {
+	case "start":
+		run = s.opts.Service.Start
+	case "stop":
+		run = s.opts.Service.Stop
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unknown service action %q", req.Action))
+		return
+	}
+
+	status := s.opts.Service.Status(r.Context())
+	if !status.Controllable {
+		writeError(w, http.StatusForbidden, status.Reason)
+		return
+	}
+
+	if err := run(r.Context()); err != nil {
+		s.logf().Warnf("panel service %s: %v", req.Action, err)
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func intParam(q url.Values, name string, def, min, max int) (int, error) {

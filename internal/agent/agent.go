@@ -7,6 +7,7 @@ import (
 
 	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/notify"
+	"github.com/johngovr/ftpup/internal/service"
 	"github.com/johngovr/ftpup/internal/state"
 	"github.com/johngovr/ftpup/internal/tray"
 	"github.com/johngovr/ftpup/internal/web"
@@ -43,6 +44,11 @@ type Options struct {
 	// control channel. When nil the panel reports control unavailable and the
 	// tray's pause/resume items stay disabled.
 	Control web.ControlClient
+
+	// Service performs process-level control (start/stop) of the daemon
+	// service. When nil the panel reports process control unavailable and
+	// greys its service buttons out.
+	Service service.Controller
 
 	// OpenURL opens a URL in the desktop's default browser. It is a seam for
 	// tests and defaults to web.OpenBrowser.
@@ -89,6 +95,7 @@ func New(opts Options) (*Agent, error) {
 		Listen:   opts.Listen,
 		Log:      opts.Log,
 		Control:  opts.Control,
+		Service:  opts.Service,
 	}
 	if opts.AutoOpen {
 		webOpts.OnReady = func(port int) {

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,52 @@ func seedPanelAt(t *testing.T, loc *time.Location, now func() time.Time, seed fu
 		t.Fatal(err)
 	}
 	return srv, path
+}
+
+// panelWith builds a panel over a fresh empty database. Store, Location, Token
+// and Version are filled in; apply sets any additional options (a control
+// client, a service controller).
+func panelWith(t *testing.T, apply func(*Options)) *Server {
+	t.Helper()
+	loc := time.UTC
+	path := filepath.Join(testutil.TempDir(t), "state.db")
+	w, err := state.Load(path, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := state.OpenReadOnly(path, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ro.Close() })
+
+	opts := Options{Store: ro, Location: loc, Token: testToken, Version: "test"}
+	if apply != nil {
+		apply(&opts)
+	}
+	srv, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+// postJSON sends a JSON POST to path as the panel's own origin, optionally
+// carrying the run token.
+func postJSON(t *testing.T, srv *Server, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(body))
+	req.Host = "127.0.0.1"
+	req.Header.Set("Origin", "http://127.0.0.1")
+	if token != "" {
+		req.Header.Set("X-FTPUP-Token", token)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
 }
 
 func do(t *testing.T, h http.Handler, method, target, token, host, origin string) *httptest.ResponseRecorder {

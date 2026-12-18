@@ -5,15 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/johngovr/ftpup/internal/control"
-	"github.com/johngovr/ftpup/internal/state"
-	"github.com/johngovr/ftpup/internal/testutil"
 )
 
 // fakeControl records the commands the panel forwards and returns a canned
@@ -48,39 +43,12 @@ func (f *fakeControl) commands() []control.Command {
 // given control client. A nil client models control.enabled = false.
 func panelWithControl(t *testing.T, c ControlClient) *Server {
 	t.Helper()
-	loc := time.UTC
-	path := filepath.Join(testutil.TempDir(t), "state.db")
-	w, err := state.Load(path, loc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	ro, err := state.OpenReadOnly(path, loc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ro.Close() })
-
-	srv, err := New(Options{Store: ro, Location: loc, Token: testToken, Version: "test", Control: c})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return srv
+	return panelWith(t, func(o *Options) { o.Control = c })
 }
 
 func postControl(t *testing.T, srv *Server, token, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/control", strings.NewReader(body))
-	req.Host = "127.0.0.1"
-	req.Header.Set("Origin", "http://127.0.0.1")
-	if token != "" {
-		req.Header.Set("X-FTPUP-Token", token)
-	}
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	return rec
+	return postJSON(t, srv, "/api/control", token, body)
 }
 
 func TestControlEndpointForwardsCommand(t *testing.T) {

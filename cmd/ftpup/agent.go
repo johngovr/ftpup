@@ -14,6 +14,7 @@ import (
 	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/logging"
 	"github.com/johngovr/ftpup/internal/notify"
+	"github.com/johngovr/ftpup/internal/service"
 	"github.com/johngovr/ftpup/internal/state"
 	"github.com/johngovr/ftpup/internal/web"
 )
@@ -125,6 +126,7 @@ func cmdAgent(args []string) int {
 		AutoOpen:          cfg.UI.Enabled && cfg.UI.OpenBrowser,
 		LogDir:            filepath.Dir(cfg.General.LogFile),
 		Control:           ctrl,
+		Service:           service.NewController(),
 	})
 	if err != nil {
 		log.Errorf("start agent: %v", err)
