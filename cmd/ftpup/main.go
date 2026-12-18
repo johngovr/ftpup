@@ -48,8 +48,10 @@ func realMain(args []string) int {
 		return cmdUninstall(args[1:])
 	case "validate", "check":
 		return cmdValidate(args[1:])
-	case "notify":
-		return cmdNotify(args[1:])
+	case "agent":
+		return cmdAgent(args[1:])
+	case "panel":
+		return cmdPanel(args[1:])
 	case "history":
 		return cmdHistory(args[1:], os.Stdout)
 	case "stats":
@@ -75,8 +77,9 @@ Usage:
   ftpup install   [-config path] [-account user]   install Windows service
   ftpup uninstall                   remove Windows service
   ftpup validate  [-config path] [-env]   validate config and watch directories
-  ftpup notify    [-config path]           run the desktop notification agent (Windows/Linux)
-  ftpup notify install|uninstall           register/remove the agent's login autostart
+  ftpup agent     [-config path]           run the desktop agent (notifications + panel)
+  ftpup agent install|uninstall            register/remove the agent's login autostart
+  ftpup panel     [-config path]           open the desktop panel in a browser
   ftpup history   [-config path] [-db path] [-file text] [-days N] [-status s] [-limit N] [-json|-csv]
   ftpup stats     [-config path] [-db path] [-days N] [-since t] [-until t] [-json|-csv]
   ftpup version                     print version

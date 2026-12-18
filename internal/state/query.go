@@ -18,6 +18,9 @@ type HistoryFilter struct {
 	Until        *time.Time
 	// Limit <= 0 means no limit.
 	Limit int
+	// Offset skips this many of the newest matching rows. It is only
+	// meaningful together with Limit and powers paginated callers.
+	Offset int
 }
 
 // DayStat is one calendar day of upload statistics.
@@ -137,6 +140,14 @@ func (s *Store) QueryHistory(f HistoryFilter) ([]ReportItem, error) {
 	if f.Limit > 0 {
 		q += " LIMIT ?"
 		args = append(args, f.Limit)
+		if f.Offset > 0 {
+			q += " OFFSET ?"
+			args = append(args, f.Offset)
+		}
+	} else if f.Offset > 0 {
+		// SQLite requires a LIMIT clause before OFFSET.
+		q += " LIMIT -1 OFFSET ?"
+		args = append(args, f.Offset)
 	}
 
 	rows, err := db.Query(q, args...)
@@ -228,6 +239,57 @@ func (s *Store) AggregateStats(since, until time.Time) (StatsResult, error) {
 		}
 	}
 	return result, nil
+}
+
+// RecentNotifications returns the most recent notification events, newest
+// first, including ones already displayed. A limit <= 0 means no limit.
+func (s *Store) RecentNotifications(limit int) ([]Notification, error) {
+	db, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = -1
+	}
+	rows, err := db.Query(`
+		SELECT id, kind, severity, title, body, bytes, created_at, displayed_at, attempts
+		FROM notification
+		ORDER BY id DESC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query recent notifications: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Notification
+	for rows.Next() {
+		var n Notification
+		var createdMS int64
+		var displayedMS sql.NullInt64
+		if err := rows.Scan(&n.ID, &n.Kind, &n.Severity, &n.Title, &n.Body, &n.Bytes,
+			&createdMS, &displayedMS, &n.Attempts); err != nil {
+			return nil, fmt.Errorf("scan recent notification: %w", err)
+		}
+		n.CreatedAt = s.fromMS(createdMS)
+		if displayedMS.Valid {
+			t := s.fromMS(displayedMS.Int64)
+			n.DisplayedAt = &t
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate recent notifications: %w", err)
+	}
+	return out, nil
+}
+
+// DaysWindow returns the half-open [since, until) window for "the last N days,
+// counting today" in loc, ending at now. Both `ftpup stats` and the panel use
+// it so their day windows cannot drift apart.
+func DaysWindow(days int, now time.Time, loc *time.Location) (time.Time, time.Time) {
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).
+		AddDate(0, 0, -(days - 1))
+	return start, now
 }
 
 func sortDayStats(days []DayStat) {

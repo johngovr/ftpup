@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ftpup 面板</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>ftpup 面板</h1>
+    <nav>
+      <button data-tab="history" class="active">上传历史</button>
+      <button data-tab="stats">每日统计</button>
+      <button data-tab="notifications">近期通知</button>
+      <button data-tab="status">状态</button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="history" class="tab">
+      <form id="history-filters">
+        <input type="search" name="file" placeholder="文件名（模糊）">
+        <select name="status">
+          <option value="">全部状态</option>
+          <option value="ok">ok</option>
+          <option value="overwritten">overwritten</option>
+          <option value="skipped_same">skipped_same</option>
+          <option value="skipped_exists">skipped_exists</option>
+          <option value="failed">failed</option>
+        </select>
+        <select name="days">
+          <option value="0">全部时间</option>
+          <option value="1">今天</option>
+          <option value="7" selected>近 7 天</option>
+          <option value="30">近 30 天</option>
+        </select>
+        <button type="submit">查询</button>
+      </form>
+      <table>
+        <thead>
+          <tr><th>完成时间</th><th>文件名</th><th>大小</th><th>状态</th><th>耗时</th><th>远程路径</th><th>错误</th></tr>
+        </thead>
+        <tbody id="history-rows"></tbody>
+      </table>
+      <div class="pager">
+        <button id="history-prev" type="button">上一页</button>
+        <span id="history-page"></span>
+        <button id="history-next" type="button">下一页</button>
+      </div>
+    </section>
+
+    <section id="stats" class="tab hidden">
+      <form id="stats-filters">
+        <select name="days">
+          <option value="7" selected>近 7 天</option>
+          <option value="14">近 14 天</option>
+          <option value="30">近 30 天</option>
+        </select>
+        <button type="submit">刷新</button>
+      </form>
+      <p id="stats-totals"></p>
+      <table>
+        <thead>
+          <tr><th>日期</th><th>文件数</th><th>传输量</th><th>成功</th><th>失败</th><th>跳过</th></tr>
+        </thead>
+        <tbody id="stats-rows"></tbody>
+      </table>
+    </section>
+
+    <section id="notifications" class="tab hidden">
+      <ul id="notification-list"></ul>
+    </section>
+
+    <section id="status" class="tab hidden">
+      <pre id="status-body">加载中…</pre>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

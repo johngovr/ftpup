@@ -1,6 +1,6 @@
 //go:build linux
 
-package notify
+package agent
 
 import (
 	"errors"
@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const notifyUnitName = "ftpup-notify.service"
+const unitName = "ftpup-agent.service"
 
 // systemctlRunner runs `systemctl --user <args>` and returns its diagnostics.
 // It is a variable so tests can fake it.
@@ -43,10 +43,7 @@ func InstallAutostart(configPath string) error {
 	if err != nil {
 		return err
 	}
-	if err := installAutostartIn(unitDir, exe, configPath, systemctlRunner); err != nil {
-		return err
-	}
-	return nil
+	return installAutostartIn(unitDir, exe, configPath, systemctlRunner)
 }
 
 func installAutostartIn(unitDir, exe, configPath string, run func(args ...string) error) error {
@@ -57,15 +54,15 @@ func installAutostartIn(unitDir, exe, configPath string, run func(args ...string
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
 		return fmt.Errorf("create systemd user unit directory: %w", err)
 	}
-	unitPath := filepath.Join(unitDir, notifyUnitName)
-	content := renderNotifyUnit(exe, absConfig)
+	unitPath := filepath.Join(unitDir, unitName)
+	content := renderUnit(exe, absConfig)
 	if err := os.WriteFile(unitPath, []byte(content), 0o644); err != nil {
-		return fmt.Errorf("write notify unit: %w", err)
+		return fmt.Errorf("write agent unit: %w", err)
 	}
 	if err := run("daemon-reload"); err != nil {
 		return err
 	}
-	if err := run("enable", "--now", notifyUnitName); err != nil {
+	if err := run("enable", "--now", unitName); err != nil {
 		return err
 	}
 	return nil
@@ -82,12 +79,12 @@ func UninstallAutostart() error {
 }
 
 func uninstallAutostartFrom(unitDir string, run func(args ...string) error) error {
-	unitPath := filepath.Join(unitDir, notifyUnitName)
+	unitPath := filepath.Join(unitDir, unitName)
 	// Best effort: the unit may already be stopped/disabled, or there may be no
 	// user systemd manager in this environment.
-	_ = run("disable", "--now", notifyUnitName)
+	_ = run("disable", "--now", unitName)
 	if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove notify unit: %w", err)
+		return fmt.Errorf("remove agent unit: %w", err)
 	}
 	_ = run("daemon-reload")
 	return nil
@@ -101,10 +98,10 @@ func userUnitDir() (string, error) {
 	return filepath.Join(dir, "systemd", "user"), nil
 }
 
-func renderNotifyUnit(exe, configPath string) string {
-	execStart := quoteUnitArg(exe) + " notify -config " + quoteUnitArg(configPath)
+func renderUnit(exe, configPath string) string {
+	execStart := quoteUnitArg(exe) + " agent -config " + quoteUnitArg(configPath)
 	return "[Unit]\n" +
-		"Description=ftpup desktop notification agent\n" +
+		"Description=ftpup desktop agent\n" +
 		"PartOf=graphical-session.target\n" +
 		"After=graphical-session.target\n" +
 		"\n" +
@@ -132,14 +129,14 @@ func AcquireSingleInstance() (func(), bool, error) {
 	path := lockPath()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, false, fmt.Errorf("open notify lock: %w", err)
+		return nil, false, fmt.Errorf("open agent lock: %w", err)
 	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("lock notify instance: %w", err)
+		return nil, false, fmt.Errorf("lock agent instance: %w", err)
 	}
 	_ = f.Truncate(0)
 	_, _ = f.WriteString(strconv.Itoa(os.Getpid()) + "\n")
@@ -152,7 +149,7 @@ func AcquireSingleInstance() (func(), bool, error) {
 
 func lockPath() string {
 	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
-		return filepath.Join(runtimeDir, "ftpup-notify.lock")
+		return filepath.Join(runtimeDir, "ftpup-agent.lock")
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("ftpup-notify-%d.lock", os.Getuid()))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("ftpup-agent-%d.lock", os.Getuid()))
 }

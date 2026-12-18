@@ -326,19 +326,22 @@ func TestStatsEmptyWindowAndBadRange(t *testing.T) {
 	}
 }
 
-func TestNotifyUnsupportedOnOtherPlatforms(t *testing.T) {
+func TestAgentUnsupportedOnOtherPlatforms(t *testing.T) {
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
-		t.Skip("desktop notifications are supported on this platform")
+		t.Skip("the desktop agent is supported on this platform")
 	}
-	if code := realMain([]string{"notify"}); code != exitConfig {
-		t.Fatalf("notify exit = %d, want %d", code, exitConfig)
+	if code := realMain([]string{"agent"}); code != exitConfig {
+		t.Fatalf("agent exit = %d, want %d", code, exitConfig)
 	}
-	if code := realMain([]string{"notify", "install"}); code != exitConfig {
-		t.Fatalf("notify install exit = %d, want %d", code, exitConfig)
+	if code := realMain([]string{"agent", "install"}); code != exitConfig {
+		t.Fatalf("agent install exit = %d, want %d", code, exitConfig)
+	}
+	if code := realMain([]string{"panel"}); code != exitConfig {
+		t.Fatalf("panel exit = %d, want %d", code, exitConfig)
 	}
 }
 
-func TestNotifyInstallUninstallLinux(t *testing.T) {
+func TestAgentInstallUninstallLinux(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("systemd user unit is Linux specific")
 	}
@@ -359,10 +362,10 @@ func TestNotifyInstallUninstallLinux(t *testing.T) {
 	t.Setenv("FAKE_SYSTEMCTL_LOG", logPath)
 	t.Setenv("XDG_CONFIG_HOME", configHome)
 
-	if code := cmdNotifyInstall([]string{"-config", cfgPath}); code != exitOK {
-		t.Fatalf("notify install exit = %d, want %d", code, exitOK)
+	if code := cmdAgentInstall([]string{"-config", cfgPath}); code != exitOK {
+		t.Fatalf("agent install exit = %d, want %d", code, exitOK)
 	}
-	unitPath := filepath.Join(configHome, "systemd", "user", "ftpup-notify.service")
+	unitPath := filepath.Join(configHome, "systemd", "user", "ftpup-agent.service")
 	body, err := os.ReadFile(unitPath)
 	if err != nil {
 		t.Fatalf("read unit: %v", err)
@@ -372,7 +375,7 @@ func TestNotifyInstallUninstallLinux(t *testing.T) {
 		"[Unit]",
 		"After=graphical-session.target",
 		"ExecStart=",
-		" notify -config ",
+		" agent -config ",
 		"Restart=on-failure",
 		"WantedBy=graphical-session.target",
 	} {
@@ -384,8 +387,8 @@ func TestNotifyInstallUninstallLinux(t *testing.T) {
 		t.Fatalf("unit does not reference config %q:\n%s", cfgPath, unit)
 	}
 
-	if code := cmdNotifyUninstall(nil); code != exitOK {
-		t.Fatalf("notify uninstall exit = %d, want %d", code, exitOK)
+	if code := cmdAgentUninstall(nil); code != exitOK {
+		t.Fatalf("agent uninstall exit = %d, want %d", code, exitOK)
 	}
 	if _, err := os.Stat(unitPath); !os.IsNotExist(err) {
 		t.Fatalf("unit still exists after uninstall, err=%v", err)
@@ -397,11 +400,35 @@ func TestNotifyInstallUninstallLinux(t *testing.T) {
 	logged := string(calls)
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user enable --now ftpup-notify.service",
-		"--user disable --now ftpup-notify.service",
+		"--user enable --now ftpup-agent.service",
+		"--user disable --now ftpup-agent.service",
 	} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("systemctl log missing %q:\n%s", want, logged)
 		}
+	}
+}
+
+func TestAgentAndPanelRequireConfig(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("the desktop agent is unsupported on this platform")
+	}
+	// An explicit config path that does not exist makes these commands fail
+	// with the config exit code before doing any platform work.
+	missing := filepath.Join(testutil.TempDir(t), "does-not-exist.toml")
+	for _, args := range [][]string{
+		{"agent", "-config", missing},
+		{"agent", "install", "-config", missing},
+		{"panel", "-config", missing},
+	} {
+		if code := realMain(args); code != exitConfig {
+			t.Fatalf("%v exit = %d, want %d", args, code, exitConfig)
+		}
+	}
+}
+
+func TestNotifyCommandRemoved(t *testing.T) {
+	if code := realMain([]string{"notify"}); code != exitConfig {
+		t.Fatalf("removed notify command exit = %d, want %d", code, exitConfig)
 	}
 }

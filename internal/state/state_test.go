@@ -560,6 +560,146 @@ func TestAggregateStats(t *testing.T) {
 	}
 }
 
+func TestQueryHistoryPaginates(t *testing.T) {
+	loc := time.UTC
+	s, err := Load(filepath.Join(testutil.TempDir(t), "s.db"), loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	base := time.Date(2026, 12, 17, 12, 0, 0, 0, loc)
+	for i := 0; i < 5; i++ {
+		if err := s.RecordResult(ReportItem{
+			Path: filepath.Join("/in", fmt.Sprintf("f%d.txt", i)), FileName: fmt.Sprintf("f%d.txt", i),
+			Size: int64(i), Status: StatusOK,
+			StartedAt:  base.Add(time.Duration(i) * time.Minute),
+			FinishedAt: base.Add(time.Duration(i) * time.Minute),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	page1, err := s.QueryHistory(HistoryFilter{Limit: 2, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page2, err := s.QueryHistory(HistoryFilter{Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page1) != 2 || len(page2) != 2 {
+		t.Fatalf("page sizes = %d/%d, want 2/2", len(page1), len(page2))
+	}
+	if page1[0].FileName != "f4.txt" || page1[1].FileName != "f3.txt" {
+		t.Fatalf("page1 = %q/%q, want f4/f3", page1[0].FileName, page1[1].FileName)
+	}
+	if page2[0].FileName != "f2.txt" || page2[1].FileName != "f1.txt" {
+		t.Fatalf("page2 = %q/%q, want f2/f1", page2[0].FileName, page2[1].FileName)
+	}
+
+	// Offset without a limit still skips the newest rows.
+	tail, err := s.QueryHistory(HistoryFilter{Offset: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tail) != 2 || tail[0].FileName != "f1.txt" || tail[1].FileName != "f0.txt" {
+		t.Fatalf("tail = %+v", tail)
+	}
+}
+
+func TestRecentNotificationsIncludesDisplayed(t *testing.T) {
+	loc := time.UTC
+	s, err := Load(filepath.Join(testutil.TempDir(t), "s.db"), loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	base := time.Date(2026, 12, 17, 12, 0, 0, 0, loc)
+	for i := 0; i < 3; i++ {
+		if err := s.AddNotification(Notification{
+			Kind: NotificationFile, Severity: SeverityInfo,
+			Title: fmt.Sprintf("n%d", i), Body: "b", CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending, err := s.UndisplayedNotifications(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkNotificationDisplayed(pending[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.RecentNotifications(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("recent = %d, want 2 (limit)", len(got))
+	}
+	if got[0].Title != "n2" || got[1].Title != "n1" {
+		t.Fatalf("order = %q/%q, want n2/n1 (newest first)", got[0].Title, got[1].Title)
+	}
+
+	all, err := s.RecentNotifications(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("all recent = %d, want 3", len(all))
+	}
+	if all[2].DisplayedAt == nil {
+		t.Fatalf("displayed notification lost its displayed_at: %+v", all[2])
+	}
+	if all[0].DisplayedAt != nil {
+		t.Fatalf("pending notification must have no displayed_at: %+v", all[0])
+	}
+}
+
+func TestParseStatuses(t *testing.T) {
+	statuses, err := ParseStatuses([]string{"ok", "failed,skipped_same", " "})
+	if err != nil {
+		t.Fatalf("ParseStatuses: %v", err)
+	}
+	want := []Status{StatusOK, StatusFailed, StatusSkippedSame}
+	if len(statuses) != len(want) {
+		t.Fatalf("statuses = %v, want %v", statuses, want)
+	}
+	for i, st := range statuses {
+		if st != want[i] {
+			t.Fatalf("statuses[%d] = %q, want %q", i, st, want[i])
+		}
+	}
+
+	if _, err := ParseStatuses([]string{"bogus"}); err == nil {
+		t.Fatalf("expected an error for an unknown status")
+	}
+	for _, st := range want {
+		if !st.Valid() {
+			t.Fatalf("%q should be valid", st)
+		}
+	}
+	if Status("nope").Valid() {
+		t.Fatalf("unknown status reported valid")
+	}
+}
+
+func TestDaysWindowIncludesToday(t *testing.T) {
+	loc := time.UTC
+	now := time.Date(2026, 12, 18, 15, 30, 0, 0, loc)
+	since, until := DaysWindow(3, now, loc)
+	wantSince := time.Date(2026, 12, 16, 0, 0, 0, 0, loc)
+	if !since.Equal(wantSince) {
+		t.Fatalf("since = %s, want %s", since, wantSince)
+	}
+	if !until.Equal(now) {
+		t.Fatalf("until = %s, want %s", until, now)
+	}
+}
+
 func TestOpenReadOnlyMissingDoesNotCreate(t *testing.T) {
 	path := filepath.Join(testutil.TempDir(t), "missing.db")
 	if _, err := OpenReadOnly(path, time.UTC); err == nil {

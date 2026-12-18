@@ -1,0 +1,169 @@
+"use strict";
+
+// The panel is read-only. It reads its one-time token from the URL the agent
+// opened and sends it as a header on every API call.
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+
+async function api(path) {
+  const res = await fetch(path, { headers: { "X-FTPUP-Token": TOKEN } });
+  if (!res.ok) {
+    const detail = await res.json().catch(() => ({}));
+    throw new Error(detail.error || ("HTTP " + res.status));
+  }
+  return res.json();
+}
+
+function humanSize(bytes) {
+  if (!bytes) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i++;
+  }
+  return (i === 0 ? value : value.toFixed(1)) + " " + units[i];
+}
+
+function durationText(ms) {
+  if (!ms || ms <= 0) return "-";
+  if (ms < 1000) return ms + " ms";
+  return (ms / 1000).toFixed(1) + " s";
+}
+
+function text(value) {
+  const td = document.createElement("td");
+  td.textContent = value == null || value === "" ? "-" : String(value);
+  return td;
+}
+
+const state = { offset: 0, limit: 50 };
+
+async function loadHistory() {
+  const form = document.getElementById("history-filters");
+  const params = new URLSearchParams();
+  const file = form.file.value.trim();
+  if (file) params.set("file", file);
+  if (form.status.value) params.set("status", form.status.value);
+  if (form.days.value !== "0") params.set("days", form.days.value);
+  params.set("limit", String(state.limit));
+  params.set("offset", String(state.offset));
+
+  const data = await api("/api/history?" + params.toString());
+  const tbody = document.getElementById("history-rows");
+  tbody.replaceChildren();
+  for (const item of data.items) {
+    const tr = document.createElement("tr");
+    tr.append(
+      text(new Date(item.finished_at).toLocaleString()),
+      text(item.file_name),
+      text(humanSize(item.size)),
+      text(item.status),
+      text(durationText(durationMs(item))),
+      text(item.remote_path),
+      text(item.error),
+    );
+    tbody.append(tr);
+  }
+  const page = Math.floor(data.offset / (data.limit || state.limit)) + 1;
+  document.getElementById("history-page").textContent =
+    "第 " + page + " 页 · 本页 " + data.count + " 条";
+  document.getElementById("history-prev").disabled = data.offset === 0;
+  document.getElementById("history-next").disabled = data.count < data.limit;
+}
+
+function durationMs(item) {
+  const started = Date.parse(item.started_at);
+  const finished = Date.parse(item.finished_at);
+  if (!started || !finished || finished < started) return 0;
+  return finished - started;
+}
+
+async function loadStats() {
+  const days = document.getElementById("stats-filters").days.value;
+  const data = await api("/api/stats?days=" + days);
+  const totals = data.totals || {};
+  document.getElementById("stats-totals").textContent =
+    "合计: 文件 " + (totals.files || 0) + " · 传输量 " + humanSize(totals.bytes) +
+    " · 成功 " + (totals.ok || 0) + " · 失败 " + (totals.failed || 0) +
+    " · 跳过 " + (totals.skipped || 0) + " · 日均 " + humanSize(data.average_bytes);
+
+  const tbody = document.getElementById("stats-rows");
+  tbody.replaceChildren();
+  for (const day of data.days || []) {
+    const tr = document.createElement("tr");
+    tr.append(
+      text(day.date),
+      text(day.files),
+      text(humanSize(day.bytes)),
+      text(day.ok),
+      text(day.failed),
+      text(day.skipped),
+    );
+    tbody.append(tr);
+  }
+}
+
+async function loadNotifications() {
+  const data = await api("/api/notifications?limit=50");
+  const list = document.getElementById("notification-list");
+  list.replaceChildren();
+  for (const item of data.items) {
+    const li = document.createElement("li");
+    li.className = "severity-" + item.severity;
+    const title = document.createElement("strong");
+    title.textContent = item.title;
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = new Date(item.created_at).toLocaleString() +
+      " · " + item.severity + (item.displayed_at ? " · 已显示" : " · 待显示");
+    const body = document.createElement("pre");
+    body.textContent = item.body;
+    li.append(title, meta, body);
+    list.append(li);
+  }
+}
+
+async function loadStatus() {
+  const data = await api("/api/status");
+  document.getElementById("status-body").textContent = JSON.stringify(data, null, 2);
+}
+
+function activate(tab) {
+  for (const section of document.querySelectorAll(".tab")) {
+    section.classList.toggle("hidden", section.id !== tab);
+  }
+  for (const button of document.querySelectorAll("nav button")) {
+    button.classList.toggle("active", button.dataset.tab === tab);
+  }
+}
+
+document.querySelectorAll("nav button").forEach((button) => {
+  button.addEventListener("click", () => activate(button.dataset.tab));
+});
+document.getElementById("history-filters").addEventListener("submit", (e) => {
+  e.preventDefault();
+  state.offset = 0;
+  loadHistory().catch(showError);
+});
+document.getElementById("history-prev").addEventListener("click", () => {
+  state.offset = Math.max(0, state.offset - state.limit);
+  loadHistory().catch(showError);
+});
+document.getElementById("history-next").addEventListener("click", () => {
+  state.offset += state.limit;
+  loadHistory().catch(showError);
+});
+document.getElementById("stats-filters").addEventListener("submit", (e) => {
+  e.preventDefault();
+  loadStats().catch(showError);
+});
+
+function showError(err) {
+  document.getElementById("status-body").textContent = "错误: " + err.message;
+}
+
+loadHistory().catch(showError);
+loadStats().catch(showError);
+loadNotifications().catch(showError);
+loadStatus().catch(showError);

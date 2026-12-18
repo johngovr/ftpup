@@ -1,6 +1,6 @@
 //go:build windows
 
-package notify
+package agent
 
 import (
 	"fmt"
@@ -13,7 +13,7 @@ import (
 
 const (
 	runKeyPath   = `Software\Microsoft\Windows\CurrentVersion\Run`
-	runValueName = "ftpup-notify"
+	runValueName = "ftpup-agent"
 )
 
 // InstallAutostart registers the agent under the current user's Run key so it
@@ -29,7 +29,7 @@ func InstallAutostart(configPath string) error {
 	}
 	defer k.Close()
 
-	cmd := fmt.Sprintf("\"%s\" notify -config \"%s\"", exe, configPath)
+	cmd := fmt.Sprintf("\"%s\" agent -config \"%s\"", exe, configPath)
 	if err := k.SetStringValue(runValueName, cmd); err != nil {
 		return fmt.Errorf("write run value: %w", err)
 	}
@@ -58,10 +58,10 @@ func UninstallAutostart() error {
 // OS releases the lock when the process exits, so a crash cannot leave a stale
 // lock behind.
 func AcquireSingleInstance() (func(), bool, error) {
-	path := filepath.Join(os.TempDir(), "ftpup-notify.lock")
+	path := filepath.Join(os.TempDir(), "ftpup-agent.lock")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, false, fmt.Errorf("open notify lock: %w", err)
+		return nil, false, fmt.Errorf("open agent lock: %w", err)
 	}
 	ol := new(windows.Overlapped)
 	if err := windows.LockFileEx(windows.Handle(f.Fd()),
@@ -70,7 +70,7 @@ func AcquireSingleInstance() (func(), bool, error) {
 		if err == windows.ERROR_LOCK_VIOLATION {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("lock notify instance: %w", err)
+		return nil, false, fmt.Errorf("lock agent instance: %w", err)
 	}
 	release := func() {
 		_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, ol)

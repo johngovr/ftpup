@@ -50,10 +50,10 @@ func New(cfg *config.Config) (*Logger, error) {
 	return newFile(cfg.General.LogFile, cfg)
 }
 
-// NewNotify builds the notify agent's logger. It writes next to the daemon log
+// NewAgent builds the desktop agent's logger. It writes next to the daemon log
 // so the two rotating files cannot interfere with each other.
-func NewNotify(cfg *config.Config) (*Logger, error) {
-	path := filepath.Join(filepath.Dir(cfg.General.LogFile), "notify.log")
+func NewAgent(cfg *config.Config) (*Logger, error) {
+	path := filepath.Join(filepath.Dir(cfg.General.LogFile), "agent.log")
 	return newFile(path, cfg)
 }
 

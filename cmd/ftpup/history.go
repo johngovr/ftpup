@@ -20,14 +20,6 @@ import (
 
 const timeLayout = "2006-01-02 15:04:05"
 
-var validStatuses = map[state.Status]bool{
-	state.StatusOK:            true,
-	state.StatusSkippedSame:   true,
-	state.StatusSkippedExists: true,
-	state.StatusOverwritten:   true,
-	state.StatusFailed:        true,
-}
-
 // statusFlags collects repeated -status values.
 type statusFlags []string
 
@@ -64,7 +56,7 @@ func cmdHistory(args []string, out io.Writer) int {
 		fmt.Fprintln(os.Stderr, "history: -limit must be >= 0")
 		return exitConfig
 	}
-	sts, err := parseStatuses(statuses)
+	sts, err := state.ParseStatuses(statuses)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "history: %v\n", err)
 		return exitConfig
@@ -227,24 +219,6 @@ func loadQueryConfig(configFlag, dbFlag string) (*config.Config, string, int) {
 	return cfg, db, exitOK
 }
 
-func parseStatuses(raw []string) ([]state.Status, error) {
-	out := make([]state.Status, 0, len(raw))
-	for _, v := range raw {
-		for _, part := range strings.Split(v, ",") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
-			}
-			st := state.Status(part)
-			if !validStatuses[st] {
-				return nil, fmt.Errorf("invalid status %q (ok|skipped_same|skipped_exists|overwritten|failed)", part)
-			}
-			out = append(out, st)
-		}
-	}
-	return out, nil
-}
-
 // parseRange turns -days / -since / -until into a half-open time window.
 func parseRange(days int, sinceStr, untilStr string, loc *time.Location, now time.Time) (*time.Time, *time.Time, error) {
 	var since, until *time.Time
@@ -263,10 +237,8 @@ func parseRange(days int, sinceStr, untilStr string, loc *time.Location, now tim
 		until = &t
 	}
 	if since == nil && until == nil && days > 0 {
-		start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).
-			AddDate(0, 0, -(days - 1))
+		start, end := state.DaysWindow(days, now, loc)
 		since = &start
-		end := now
 		until = &end
 	}
 	if since != nil && until == nil {

@@ -1,4 +1,6 @@
-package notify
+// Package agent orchestrates the desktop agent: it polls notification events,
+// displays them, and hosts the read-only web panel in the user session.
+package agent
 
 import (
 	"context"
@@ -6,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/notify"
 	"github.com/johngovr/ftpup/internal/state"
 )
 
@@ -28,16 +31,6 @@ const (
 	maxUnavailableBackoff     = time.Minute
 )
 
-// ErrUnavailable marks a transient "notification service is not ready"
-// failure. The agent keeps the event pending and retries with backoff instead
-// of counting it against the display attempt limit.
-var ErrUnavailable = errors.New("notification service unavailable")
-
-// Displayer shows one notification. Implementations are platform specific.
-type Displayer interface {
-	Display(ctx context.Context, n state.Notification) error
-}
-
 // Logger is the subset of logging.Logger used by the agent.
 type Logger interface {
 	Debugf(format string, args ...any)
@@ -46,10 +39,10 @@ type Logger interface {
 	Errorf(format string, args ...any)
 }
 
-// Agent polls notification events and hands them to a Displayer.
-type Agent struct {
+// Poller polls notification events and hands them to a Displayer.
+type Poller struct {
 	store       *state.Store
-	display     Displayer
+	display     notify.Displayer
 	log         Logger
 	minInterval time.Duration
 	poll        time.Duration
@@ -60,13 +53,13 @@ type Agent struct {
 	unavailableUntil   time.Time
 }
 
-// NewAgent builds an agent. minInterval is the collapse window for file
+// NewPoller builds a poller. minInterval is the collapse window for file
 // notifications.
-func NewAgent(store *state.Store, display Displayer, log Logger, minInterval time.Duration) *Agent {
+func NewPoller(store *state.Store, display notify.Displayer, log Logger, minInterval time.Duration) *Poller {
 	if minInterval < 0 {
 		minInterval = 0
 	}
-	return &Agent{
+	return &Poller{
 		store:       store,
 		display:     display,
 		log:         log,
@@ -77,14 +70,14 @@ func NewAgent(store *state.Store, display Displayer, log Logger, minInterval tim
 }
 
 // SetNow replaces the clock (tests only).
-func (a *Agent) SetNow(now func() time.Time) { a.now = now }
+func (a *Poller) SetNow(now func() time.Time) { a.now = now }
 
 // SetPollInterval replaces the poll interval (tests only).
-func (a *Agent) SetPollInterval(d time.Duration) { a.poll = d }
+func (a *Poller) SetPollInterval(d time.Duration) { a.poll = d }
 
 // Run polls until ctx is cancelled.
-func (a *Agent) Run(ctx context.Context) error {
-	a.log.Infof("notify agent started (poll=%s min_interval=%s)", a.poll, a.minInterval)
+func (a *Poller) Run(ctx context.Context) error {
+	a.log.Infof("notification poller started (poll=%s min_interval=%s)", a.poll, a.minInterval)
 	a.maybePrune()
 	a.pollOnce(ctx)
 
@@ -93,7 +86,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			a.log.Infof("notify agent stopped")
+			a.log.Infof("notification poller stopped")
 			return nil
 		case <-ticker.C:
 			a.pollOnce(ctx)
@@ -102,9 +95,9 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 // PollOnce runs one poll cycle. Exposed for tests.
-func (a *Agent) PollOnce(ctx context.Context) { a.pollOnce(ctx) }
+func (a *Poller) PollOnce(ctx context.Context) { a.pollOnce(ctx) }
 
-func (a *Agent) pollOnce(ctx context.Context) {
+func (a *Poller) pollOnce(ctx context.Context) {
 	a.maybePrune()
 	if a.now().Before(a.unavailableUntil) {
 		return
@@ -119,7 +112,7 @@ func (a *Agent) pollOnce(ctx context.Context) {
 			return
 		}
 		if err := a.show(ctx, group); err != nil {
-			if errors.Is(err, ErrUnavailable) {
+			if errors.Is(err, notify.ErrUnavailable) {
 				a.deferUnavailable(err)
 				return
 			}
@@ -136,7 +129,7 @@ func (a *Agent) pollOnce(ctx context.Context) {
 	}
 }
 
-func (a *Agent) deferUnavailable(err error) {
+func (a *Poller) deferUnavailable(err error) {
 	first := a.unavailableBackoff == 0
 	if first {
 		a.unavailableBackoff = initialUnavailableBackoff
@@ -152,7 +145,7 @@ func (a *Agent) deferUnavailable(err error) {
 	a.unavailableUntil = a.now().Add(a.unavailableBackoff)
 }
 
-func (a *Agent) clearUnavailable() {
+func (a *Poller) clearUnavailable() {
 	if a.unavailableBackoff == 0 {
 		return
 	}
@@ -161,15 +154,15 @@ func (a *Agent) clearUnavailable() {
 	a.unavailableUntil = time.Time{}
 }
 
-func (a *Agent) show(ctx context.Context, group []state.Notification) error {
+func (a *Poller) show(ctx context.Context, group []state.Notification) error {
 	if len(group) == 1 {
 		return a.display.Display(ctx, group[0])
 	}
 	a.log.Debugf("collapsing %d file notifications", len(group))
-	return a.display.Display(ctx, NewSummaryEvent(group, a.now()))
+	return a.display.Display(ctx, notify.NewSummaryEvent(group, a.now()))
 }
 
-func (a *Agent) noteFailure(group []state.Notification) {
+func (a *Poller) noteFailure(group []state.Notification) {
 	for _, e := range group {
 		attempts, err := a.store.NoteNotificationAttempt(e.ID)
 		if err != nil {
@@ -185,7 +178,7 @@ func (a *Agent) noteFailure(group []state.Notification) {
 	}
 }
 
-func (a *Agent) maybePrune() {
+func (a *Poller) maybePrune() {
 	now := a.now()
 	if !a.lastPrune.IsZero() && now.Sub(a.lastPrune) < pruneInterval {
 		return
@@ -228,6 +221,6 @@ func canMerge(group []state.Notification, e state.Notification, minInterval time
 	return e.CreatedAt.Sub(first.CreatedAt) <= minInterval
 }
 
-func (a *Agent) String() string {
-	return fmt.Sprintf("notify.Agent(min_interval=%s)", a.minInterval)
+func (a *Poller) String() string {
+	return fmt.Sprintf("agent.Poller(min_interval=%s)", a.minInterval)
 }

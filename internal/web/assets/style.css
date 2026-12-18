@@ -1,0 +1,116 @@
+:root {
+  color-scheme: light dark;
+  --border: #d0d7de;
+  --muted: #57606a;
+  --accent: #0969da;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+  font-size: 14px;
+  color: inherit;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  padding: 0.75rem 1.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+header h1 { font-size: 1.1rem; margin: 0; }
+
+nav { display: flex; gap: 0.5rem; }
+
+nav button {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+nav button.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+main { padding: 1.5rem; }
+
+.hidden { display: none; }
+
+form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+input, select, button {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}
+
+button { cursor: pointer; }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th, td {
+  text-align: left;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+th { color: var(--muted); font-weight: 600; }
+
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+#notification-list { list-style: none; padding: 0; margin: 0; }
+
+#notification-list li {
+  padding: 0.75rem;
+  margin-bottom: 0.5rem;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 6px;
+}
+
+#notification-list li.severity-error { border-left-color: #cf222e; }
+#notification-list li.severity-info { border-left-color: var(--accent); }
+
+#notification-list .meta {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85em;
+  margin: 0.2rem 0;
+}
+
+#notification-list pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: inherit;
+}
+
+#status-body {
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: auto;
+}
