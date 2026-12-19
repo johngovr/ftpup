@@ -54,4 +54,6 @@ accepted
 - 新增纯 Go 依赖：`github.com/gogpu/systray`（+ 其 `godbus/dbus/v5`）、Windows 侧
   `github.com/Microsoft/go-winio`。实测体积增量 Linux 约 +4.9 MB、Windows 约 +2.1 MB。
 - 面板只读展示，控制限于功能级与进程级动作；控制通道失败不影响上传 / 删除 / 批次。
+  （「面板只读」与「无配置热加载」两条已由 **ADR-0006** 取代：面板改为可编辑配置并新增
+  配置级 `reload`；本 ADR 其余决策仍有效。）
 - 无桌面会话的 Linux 服务器只保留命令行能力；macOS 的 `agent` 退出码 2。

@@ -39,3 +39,8 @@ ftpup 领域术语（与 spec 第 3 节同步）。
 | functional control / 功能级控制 | 通过控制通道作用于运行中 daemon 行为的控制（暂停 / 恢复 / 重试 / 立即上报 / 状态），不改变进程本身。 |
 | process control / 进程级控制 | 对守护进程服务生命周期的操作（启动 / 停止），经平台服务管理器（Windows SCM / systemd）执行。 |
 | tray / 托盘 | 桌面代理提供的系统托盘图标及其菜单（打开面板 / 暂停 / 恢复 / 打开日志目录 / 退出）。 |
+| config edit / 面板配置编辑 | 在面板「配置」页查看 / 修改 / 保存 `ftpup.toml` 的能力；口令**值**只读。 |
+| hot-effective field / 热生效项 | 运行中的 daemon 会活读、`reload` 后立即生效的配置字段。 |
+| restart-required field / 重启生效项 | 在进程启动时被读入某个对象、改动需重启该进程（daemon 或 agent）才生效的字段。 |
+| no-op field / 未生效字段 | 存在于配置与示例中、但当前无运行时效果的字段（`host_key_check` / `passive`）。 |
+| reload / 配置重载 | 控制通道动词：daemon 重读配置文件、校验并替换内存配置，回报 applied / restart_required。 |
