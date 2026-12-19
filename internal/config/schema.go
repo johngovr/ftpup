@@ -98,10 +98,9 @@ type sectionSchema struct {
 	fields []fieldSchema
 }
 
-// schemaSections is the single source of truth the panel renders. Ticket 01
-// exposes the collection and connection tables (general / watch / remote);
-// later tickets extend it to the delivery and interface tables. Every field
-// must have a toml counterpart; schema_test.go guards that.
+// schemaSections is the single source of truth the panel renders. It covers
+// every ftpup.toml table; every field must have a toml counterpart and the tiers
+// must match the spec, both of which schema_test.go guards.
 var schemaSections = []sectionSchema{
 	{
 		name:  "general",
@@ -160,6 +159,74 @@ var schemaSections = []sectionSchema{
 			{name: "concurrency", typ: TypeInt, tier: TierDaemonRestart, hint: "并发上传的 worker 数"},
 			{name: "verify_retries", typ: TypeInt, tier: TierDaemonRestart, hint: "上传后 size 校验失败时的额外重试次数"},
 			{name: "failed_dir", typ: TypeString, tier: TierDaemonRestart, hint: "重试耗尽后的归档目录；空 = watch 根的兄弟目录 ftpup-failed"},
+		},
+	},
+	{
+		name:  "delete",
+		title: "删除",
+		fields: []fieldSchema{
+			{name: "enabled", typ: TypeBool, tier: TierHot, hint: "上传成功后是否删除本地文件；false = 保留全部本地文件"},
+			{name: "after_upload", typ: TypeDuration, tier: TierHot, hint: "上传成功后延时删除（delete.enabled = true 时生效）"},
+			{name: "retry_interval", typ: TypeDuration, tier: TierHot, hint: "删除失败后的重试间隔"},
+		},
+	},
+	{
+		name:  "report",
+		title: "报告",
+		fields: []fieldSchema{
+			{name: "batch_size", typ: TypeInt, tier: TierHot, hint: "批次达到该条数即上报"},
+			{name: "idle_flush", typ: TypeDuration, tier: TierHot, hint: "空闲兜底：超过该时长即上报当前批次"},
+			{name: "flush_on_shutdown", typ: TypeBool, tier: TierHot, hint: "关闭时是否上报未满批次"},
+			{name: "csv_attachment", typ: TypeBool, tier: TierHot, hint: "邮件附件 CSV（仅 delivery = email 生效）"},
+			{name: "delivery", typ: TypeEnum, tier: TierDaemonRestart, options: []string{"log", "email"}, hint: "批次汇总的输出去向：log 写日志；email 走 SMTP"},
+		},
+	},
+	{
+		name:  "history",
+		title: "历史",
+		fields: []fieldSchema{
+			{name: "retention_days", typ: TypeInt, tier: TierHot, hint: "已上报历史的保留天数；0 = 永久"},
+		},
+	},
+	{
+		name:  "notify",
+		title: "通知",
+		fields: []fieldSchema{
+			{name: "enabled", typ: TypeBool, tier: TierHot, hint: "是否产生通知事件（Windows/Linux 有显示效果，其他平台静默）"},
+			{name: "events", typ: TypeStringList, tier: TierHot, options: []string{"file", "batch"}, hint: "通知事件类型：file 单文件完成 / batch 批次发送成功"},
+			{name: "include_skipped", typ: TypeBool, tier: TierHot, hint: "skipped_same / skipped_exists 是否也通知"},
+			{name: "min_interval", typ: TypeDuration, tier: TierAgentRestart, hint: "窗口内的单文件通知合并为一条汇总；失败与批次不合并"},
+		},
+	},
+	{
+		name:  "ui",
+		title: "界面",
+		fields: []fieldSchema{
+			{name: "enabled", typ: TypeBool, tier: TierAgentRestart, hint: "桌面代理是否提供面板与系统托盘；false = 仅显示通知"},
+			{name: "listen", typ: TypeString, tier: TierAgentRestart, hint: "面板监听地址；必须为回环，0 = 随机端口"},
+			{name: "open_browser", typ: TypeBool, tier: TierAgentRestart, hint: "启动代理时自动在默认浏览器打开面板"},
+			{name: "tray", typ: TypeBool, tier: TierAgentRestart, hint: "系统托盘图标；Linux 无托盘宿主时自动降级"},
+		},
+	},
+	{
+		name:  "control",
+		title: "控制",
+		fields: []fieldSchema{
+			{name: "enabled", typ: TypeBool, tier: TierDaemonRestart, hint: "daemon 本地控制通道；false = 面板控制按钮置灰"},
+		},
+	},
+	{
+		name:  "smtp",
+		title: "邮件",
+		fields: []fieldSchema{
+			{name: "host", typ: TypeString, tier: TierDaemonRestart, hint: "SMTP 服务器地址（仅 delivery = email 时必填）"},
+			{name: "port", typ: TypeInt, tier: TierDaemonRestart, hint: "SMTP 端口"},
+			{name: "mode", typ: TypeEnum, tier: TierDaemonRestart, options: []string{"starttls", "tls", "plain"}},
+			{name: "user", typ: TypeString, tier: TierDaemonRestart, hint: "SMTP 用户名；为空则不使用口令"},
+			{name: "password_env", typ: TypeString, tier: TierDaemonRestart, secret: true, hint: "保存 SMTP 口令的环境变量名；口令值只读"},
+			{name: "from", typ: TypeString, tier: TierDaemonRestart, hint: "发件人地址"},
+			{name: "to", typ: TypeStringList, tier: TierDaemonRestart, hint: "收件人地址列表"},
+			{name: "subject_prefix", typ: TypeString, tier: TierDaemonRestart, hint: "邮件主题前缀"},
 		},
 	},
 }

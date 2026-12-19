@@ -82,7 +82,7 @@ func TestConfigEndpointReturnsSchemaAndValues(t *testing.T) {
 		t.Fatalf("status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
 	}
 	body := decode[configBody](t, rec)
-	for _, name := range []string{"general", "watch", "remote"} {
+	for _, name := range []string{"general", "watch", "remote", "delete", "report", "history", "notify", "ui", "control", "smtp"} {
 		if body.section(name) == nil {
 			t.Fatalf("section %q missing", name)
 		}
@@ -102,6 +102,93 @@ func TestConfigEndpointReturnsSchemaAndValues(t *testing.T) {
 	}
 }
 
+// TestConfigEndpointRendersDeliveryAndInterfaceSections covers the group-2
+// tables end to end: every section renders with its fields, and each field
+// carries the effective tier the spec assigns. It reads the panel exactly like a
+// browser would, so a missing section or a drifted tier is a failure.
+func TestConfigEndpointRendersDeliveryAndInterfaceSections(t *testing.T) {
+	path := writePanelConfig(t)
+	srv := panelWithConfig(t, path, nil)
+	body := decode[configBody](t, get(t, srv, "/api/config"))
+
+	// Every section the schema knows reaches the page with at least one field.
+	for _, name := range []string{"delete", "report", "history", "notify", "ui", "control", "smtp"} {
+		sec := body.section(name)
+		if sec == nil {
+			t.Fatalf("section %q missing", name)
+		}
+		if len(sec.Fields) == 0 {
+			t.Fatalf("section %q rendered with no fields", name)
+		}
+	}
+
+	cases := []struct {
+		key   string
+		tier  config.Tier
+		value string
+	}{
+		{"delete.enabled", config.TierHot, "true"},
+		{"delete.after_upload", config.TierHot, "5m0s"},
+		{"report.delivery", config.TierDaemonRestart, "log"},
+		{"report.batch_size", config.TierHot, "50"},
+		{"history.retention_days", config.TierHot, "0"},
+		{"notify.min_interval", config.TierAgentRestart, "5s"},
+		{"notify.events", config.TierHot, "file, batch"},
+		{"ui.enabled", config.TierAgentRestart, "true"},
+		{"ui.listen", config.TierAgentRestart, "127.0.0.1:0"},
+		{"ui.tray", config.TierAgentRestart, "true"},
+		{"control.enabled", config.TierDaemonRestart, "true"},
+		{"smtp.port", config.TierDaemonRestart, "587"},
+		{"smtp.mode", config.TierDaemonRestart, "starttls"},
+		{"smtp.subject_prefix", config.TierDaemonRestart, "[ftpup]"},
+	}
+	for _, tc := range cases {
+		f := body.field(tc.key)
+		if f == nil {
+			t.Errorf("field %s missing", tc.key)
+			continue
+		}
+		if f.Tier != tc.tier {
+			t.Errorf("%s: tier = %q, want %q", tc.key, f.Tier, tc.tier)
+		}
+		if f.Value != tc.value {
+			t.Errorf("%s: value = %q, want %q", tc.key, f.Value, tc.value)
+		}
+	}
+}
+
+// TestConfigEndpointSecretFieldsAreEditableVariableNames pins the secret-field
+// contract: the *_password_env fields are ordinary daemon-restart items whose
+// value is the variable name, marked secret so the page shows only the
+// set/unset fact rather than a password.
+func TestConfigEndpointSecretFieldsAreEditableVariableNames(t *testing.T) {
+	path := writePanelConfig(t)
+	srv := panelWithConfig(t, path, nil)
+	body := decode[configBody](t, get(t, srv, "/api/config"))
+
+	cases := map[string]string{
+		"remote.password_env":       "FTPUP_TEST_PANEL_PASSWORD",
+		"remote.key_passphrase_env": "FTPUP_SFTP_KEY_PASSPHRASE",
+		"smtp.password_env":         "FTPUP_SMTP_PASSWORD",
+	}
+	for key, wantName := range cases {
+		f := body.field(key)
+		if f == nil {
+			t.Errorf("field %s missing", key)
+			continue
+		}
+		if !f.Secret {
+			t.Errorf("%s: Secret = false, want true", key)
+		}
+		if f.Tier != config.TierDaemonRestart {
+			t.Errorf("%s: tier = %q, want %q", key, f.Tier, config.TierDaemonRestart)
+		}
+		if f.Value != wantName {
+			t.Errorf("%s: value = %q, want the variable name %q", key, f.Value, wantName)
+		}
+	}
+}
+
 // TestConfigEndpointNeverExposesSecrets proves a configured secret value never
 // reaches the browser: even when the variable is set, only its presence is
 // reported.
@@ -113,7 +200,7 @@ func TestConfigEndpointNeverExposesSecrets(t *testing.T) {
 	fake := &fakeControl{resp: control.Response{
 		OK:      true,
 		Message: "secrets",
-		Data:    control.SecretStatus{Fields: map[string]bool{"remote.password_env": true, "remote.key_passphrase_env": false}},
+		Data:    control.SecretStatus{Fields: map[string]bool{"remote.password_env": true, "remote.key_passphrase_env": false, "smtp.password_env": true}},
 	}}
 	srv := panelWithConfig(t, path, func(o *Options) { o.Control = fake })
 
@@ -133,6 +220,9 @@ func TestConfigEndpointNeverExposesSecrets(t *testing.T) {
 	}
 	if got := body.Secrets.Fields["remote.key_passphrase_env"]; got != "unset" {
 		t.Fatalf("key_passphrase_env status = %q, want unset", got)
+	}
+	if got := body.Secrets.Fields["smtp.password_env"]; got != "set" {
+		t.Fatalf("smtp.password_env status = %q, want set", got)
 	}
 }
 

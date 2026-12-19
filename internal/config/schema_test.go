@@ -6,25 +6,17 @@ import (
 	"testing"
 )
 
-// groupOneSections is the set of config tables ticket 01 exposes to the panel.
-// Ticket 02 extends the schema to the remaining tables and turns the
-// completeness check below into a whole-Config one.
-var groupOneSections = map[string]any{
-	"general": General{},
-	"watch":   Watch{},
-	"remote":  Remote{},
-}
-
-// groupOneTiers records the effective tier of every field in the exposed tables,
-// transcribed from the spec's per-field classification
+// configTiers records the effective tier of every exposed field, transcribed
+// from the spec's per-field classification
 // (`.scratch/panel-config/spec.md`, "Implementation Decisions"), whose underlying
 // evidence is the per-field table in `.scratch/panel-config/material.md`. It is an
 // independent source of truth: if the schema table drifts from the spec, this test
 // disagrees.
 //
-// Note: material.md records `general.*` as read by *both* the daemon and the agent,
-// but the spec resolves them to daemon-restart; this table follows the spec.
-var groupOneTiers = map[string]Tier{
+// Note: material.md records `general.*` and `control.enabled` as read by *both* the
+// daemon and the agent, but the spec resolves them to daemon-restart; this table
+// follows the spec, because the panel's badge model has no "both processes" tier.
+var configTiers = map[string]Tier{
 	"general.timezone":        TierDaemonRestart,
 	"general.log_file":        TierDaemonRestart,
 	"general.log_level":       TierDaemonRestart,
@@ -68,6 +60,57 @@ var groupOneTiers = map[string]Tier{
 	"remote.concurrency":             TierDaemonRestart,
 	"remote.verify_retries":          TierDaemonRestart,
 	"remote.failed_dir":              TierDaemonRestart,
+
+	"delete.enabled":        TierHot,
+	"delete.after_upload":   TierHot,
+	"delete.retry_interval": TierHot,
+
+	"report.batch_size":        TierHot,
+	"report.idle_flush":        TierHot,
+	"report.flush_on_shutdown": TierHot,
+	"report.csv_attachment":    TierHot,
+	"report.delivery":          TierDaemonRestart,
+
+	"history.retention_days": TierHot,
+
+	"notify.enabled":         TierHot,
+	"notify.events":          TierHot,
+	"notify.include_skipped": TierHot,
+	"notify.min_interval":    TierAgentRestart,
+
+	"ui.enabled":      TierAgentRestart,
+	"ui.listen":       TierAgentRestart,
+	"ui.open_browser": TierAgentRestart,
+	"ui.tray":         TierAgentRestart,
+
+	"control.enabled": TierDaemonRestart,
+
+	"smtp.host":           TierDaemonRestart,
+	"smtp.port":           TierDaemonRestart,
+	"smtp.mode":           TierDaemonRestart,
+	"smtp.user":           TierDaemonRestart,
+	"smtp.password_env":   TierDaemonRestart,
+	"smtp.from":           TierDaemonRestart,
+	"smtp.to":             TierDaemonRestart,
+	"smtp.subject_prefix": TierDaemonRestart,
+}
+
+// configSectionStructs returns a zero value of every top-level config table,
+// keyed by its toml name. It reflects over Config itself so a new table cannot be
+// added without the schema (and this test) noticing.
+func configSectionStructs(t *testing.T) map[string]any {
+	t.Helper()
+	typ := reflect.TypeOf(Config{})
+	out := make(map[string]any, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		tag := typ.Field(i).Tag.Get("toml")
+		if tag == "" || tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		out[name] = reflect.New(typ.Field(i).Type).Elem().Interface()
+	}
+	return out
 }
 
 // tomlFieldNames returns the toml field names of a config table struct,
@@ -99,15 +142,17 @@ func schemaByName(t *testing.T, cfg *Config) map[string]map[string]Field {
 	return out
 }
 
-// TestSchemaCoversEveryGroupOneField pins the schema to the config structs: a
-// toml field with no schema entry, or a section the panel cannot render, both
-// fail. This is the drift guard the spec calls for.
-func TestSchemaCoversEveryGroupOneField(t *testing.T) {
+// TestSchemaCoversEveryConfigField pins the schema to the config structs: every
+// toml field of every top-level table needs a schema entry, and the schema may
+// not invent fields the structs do not have. This is the drift guard the spec
+// calls for.
+func TestSchemaCoversEveryConfigField(t *testing.T) {
 	fields := schemaByName(t, Defaults())
-	for section, sample := range groupOneSections {
+	for section, sample := range configSectionStructs(t) {
 		got, ok := fields[section]
 		if !ok {
-			t.Fatalf("schema is missing section %q", section)
+			t.Errorf("schema is missing section %q", section)
+			continue
 		}
 		for _, name := range tomlFieldNames(sample) {
 			f, ok := got[name]
@@ -133,15 +178,23 @@ func TestSchemaCoversEveryGroupOneField(t *testing.T) {
 			}
 		}
 	}
+	// The schema must expose no section the Config struct does not have.
+	sections := configSectionStructs(t)
+	for name := range fields {
+		if _, ok := sections[name]; !ok {
+			t.Errorf("schema has unknown section %q", name)
+		}
+	}
 }
 
 // TestSchemaTiersMatchSpec asserts each field's effective tier equals the
-// per-field classification recorded in the feature material.
+// per-field classification recorded in the feature material, and that every
+// classification key is actually exposed.
 func TestSchemaTiersMatchSpec(t *testing.T) {
-	seen := 0
+	seen := map[string]bool{}
 	for _, s := range Describe(Defaults()) {
 		for _, f := range s.Fields {
-			want, ok := groupOneTiers[f.Key]
+			want, ok := configTiers[f.Key]
 			if !ok {
 				t.Errorf("unclassified schema field %s", f.Key)
 				continue
@@ -149,11 +202,13 @@ func TestSchemaTiersMatchSpec(t *testing.T) {
 			if f.Tier != want {
 				t.Errorf("%s: tier = %q, want %q", f.Key, f.Tier, want)
 			}
-			seen++
+			seen[f.Key] = true
 		}
 	}
-	if seen != len(groupOneTiers) {
-		t.Errorf("schema exposes %d fields, want %d", seen, len(groupOneTiers))
+	for key := range configTiers {
+		if !seen[key] {
+			t.Errorf("schema is missing classified field %s", key)
+		}
 	}
 }
 
@@ -179,6 +234,17 @@ func TestSchemaDefaultsAndTypes(t *testing.T) {
 		{"remote.base_path", TypeString, "/"},
 		{"remote.exist_policy", TypeEnum, "skip"},
 		{"remote.retry_backoff", TypeStringList, "5s, 30s, 2m"},
+		{"delete.after_upload", TypeDuration, "5m0s"},
+		{"report.delivery", TypeEnum, "log"},
+		{"report.idle_flush", TypeDuration, "30m0s"},
+		{"notify.events", TypeStringList, "file, batch"},
+		{"notify.min_interval", TypeDuration, "5s"},
+		{"ui.listen", TypeString, "127.0.0.1:0"},
+		{"ui.tray", TypeBool, "true"},
+		{"control.enabled", TypeBool, "true"},
+		{"smtp.mode", TypeEnum, "starttls"},
+		{"smtp.port", TypeInt, "587"},
+		{"smtp.to", TypeStringList, ""},
 	}
 	for _, tc := range cases {
 		f, ok := fields[tc.key]
@@ -194,7 +260,7 @@ func TestSchemaDefaultsAndTypes(t *testing.T) {
 		}
 	}
 	// An enum without options cannot validate; an enum field must carry them.
-	for _, key := range []string{"general.log_level", "remote.protocol", "remote.auth", "remote.exist_policy", "remote.tls"} {
+	for _, key := range []string{"general.log_level", "remote.protocol", "remote.auth", "remote.exist_policy", "remote.tls", "report.delivery", "smtp.mode"} {
 		if len(fields[key].Options) == 0 {
 			t.Errorf("%s: enum has no options", key)
 		}
@@ -212,6 +278,7 @@ func TestSecretVariablesMirrorConfiguredNames(t *testing.T) {
 	cfg := Defaults()
 	cfg.Remote.PasswordEnv = "ACME_FTP_PASSWORD"
 	cfg.Remote.KeyPassphraseEnv = "ACME_KEY_PASS"
+	cfg.SMTP.PasswordEnv = "ACME_SMTP_PASSWORD"
 	vars := cfg.SecretVariables()
 
 	byField := map[string]string{}
@@ -223,5 +290,8 @@ func TestSecretVariablesMirrorConfiguredNames(t *testing.T) {
 	}
 	if byField["remote.key_passphrase_env"] != "ACME_KEY_PASS" {
 		t.Errorf("key_passphrase_env = %q, want ACME_KEY_PASS", byField["remote.key_passphrase_env"])
+	}
+	if byField["smtp.password_env"] != "ACME_SMTP_PASSWORD" {
+		t.Errorf("smtp.password_env = %q, want ACME_SMTP_PASSWORD", byField["smtp.password_env"])
 	}
 }
