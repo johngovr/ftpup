@@ -13,27 +13,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: go vet
-        run: go vet ./...
-
-      - name: gofmt
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "gofmt reported unformatted files:"
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: go test
-        run: go test ./...
-
-      # Red line: the desktop panel, tray and control channel must keep the
-      # zero-cgo, three-platform cross build. Any cgo dependency fails here.
-      - name: zero-cgo cross builds
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          GOOS=windows GOARCH=amd64 go build -o /tmp/ftpup-windows-amd64.exe ./cmd/ftpup
-          GOOS=linux   GOARCH=amd64 go build -o /tmp/ftpup-linux-amd64       ./cmd/ftpup
-          GOOS=linux   GOARCH=arm64 go build -o /tmp/ftpup-linux-arm64       ./cmd/ftpup
+      # One command mirrors the local gate: gofmt, vet, tests, zero-cgo
+      # three-platform cross builds and .scratch issue-file checks.
+      - name: make check
+        run: make check

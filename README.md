@@ -434,6 +434,7 @@ sudo systemctl status ftpup
 make build       # bin/ftpup
 make test        # go test ./...
 make vet         # go vet ./...
+make check       # 本地门禁：gofmt + vet + test + 零 cgo 三平台交叉编译 + .scratch 校验
 make dist        # dist/ 下 windows/amd64、linux/amd64、linux/arm64
 ```
 
