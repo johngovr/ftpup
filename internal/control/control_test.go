@@ -19,6 +19,8 @@ type fakeBackend struct {
 	// snap, when set, is returned verbatim from Snapshot; otherwise a minimal
 	// snapshot reflects the paused flag the fake tracks.
 	snap *Snapshot
+	// secrets is returned verbatim from SecretStatus.
+	secrets SecretStatus
 }
 
 func (b *fakeBackend) record(cmd Command) error {
@@ -51,6 +53,8 @@ func (b *fakeBackend) Snapshot() Snapshot {
 	}
 	return Snapshot{Paused: b.paused}
 }
+
+func (b *fakeBackend) SecretStatus() SecretStatus { return b.secrets }
 
 func TestHandleDispatcher(t *testing.T) {
 	b := &fakeBackend{}
@@ -248,12 +252,46 @@ func TestClientReportsUnavailableChannel(t *testing.T) {
 }
 
 func TestParseCommand(t *testing.T) {
-	for _, s := range []string{"pause", "resume", "retry-now", "flush-now", "status"} {
+	for _, s := range []string{"pause", "resume", "retry-now", "flush-now", "status", "secrets"} {
 		if _, ok := ParseCommand(s); !ok {
 			t.Errorf("ParseCommand(%q) not recognized", s)
 		}
 	}
 	if _, ok := ParseCommand("stop"); ok {
 		t.Error("ParseCommand accepted an unknown command")
+	}
+}
+
+// TestSecretsReportsEnvironmentPresence locks the secrets wire shape: the
+// daemon reports, per config field key, whether the environment variable it
+// names is set. No secret value crosses the channel.
+func TestSecretsReportsEnvironmentPresence(t *testing.T) {
+	b := &fakeBackend{secrets: SecretStatus{Fields: map[string]bool{
+		"remote.password_env":       true,
+		"remote.key_passphrase_env": false,
+	}}}
+	_, addr := startServer(t, b)
+	c := testClient(addr)
+
+	resp, err := c.Do(context.Background(), Secrets)
+	if err != nil {
+		t.Fatalf("Do(secrets): %v", err)
+	}
+	if !resp.OK {
+		t.Fatalf("secrets ok=false message=%q", resp.Message)
+	}
+	raw, err := json.Marshal(resp.Data)
+	if err != nil {
+		t.Fatalf("marshal secrets data: %v", err)
+	}
+	var got SecretStatus
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal secrets data: %v", err)
+	}
+	if !got.Fields["remote.password_env"] {
+		t.Fatalf("secrets fields = %+v, want remote.password_env set", got.Fields)
+	}
+	if got.Fields["remote.key_passphrase_env"] {
+		t.Fatalf("secrets fields = %+v, want remote.key_passphrase_env unset", got.Fields)
 	}
 }

@@ -37,13 +37,17 @@ const (
 	FlushNow Command = "flush-now"
 	// Status returns the daemon's functional-control snapshot.
 	Status Command = "status"
+	// Secrets reports, per secret-bearing config field, whether the environment
+	// variable it names is set in the daemon's environment. It carries no
+	// secret value, only presence.
+	Secrets Command = "secrets"
 )
 
 // ParseCommand maps a wire string to a Command. The boolean is false for a
 // verb the daemon does not know.
 func ParseCommand(s string) (Command, bool) {
 	switch c := Command(s); c {
-	case Pause, Resume, RetryNow, FlushNow, Status:
+	case Pause, Resume, RetryNow, FlushNow, Status, Secrets:
 		return c, true
 	default:
 		return "", false
@@ -92,6 +96,20 @@ type Backend interface {
 	FlushNow() error
 	// Snapshot returns the daemon's live runtime state for the status command.
 	Snapshot() Snapshot
+	// SecretStatus reports which secret-bearing environment variables the daemon
+	// reads are set. It never reveals a secret value.
+	SecretStatus() SecretStatus
+}
+
+// SecretStatus reports whether the environment variable each secret-bearing
+// config field names is set in the daemon's own environment. Fields maps a
+// config field key (e.g. "remote.password_env") to whether that variable is
+// present. The panel renders "已设置 / 未设置" from it and never sees a value.
+//
+// It is a config-level fact rather than live runtime state, so it lives beside
+// the status snapshot instead of inside it.
+type SecretStatus struct {
+	Fields map[string]bool `json:"fields"`
 }
 
 // handle maps one request to a response. An unknown verb and a backend error
@@ -120,6 +138,8 @@ func handle(b Backend, req Request) Response {
 		return success("report flush requested", nil)
 	case Status:
 		return success("status", b.Snapshot())
+	case Secrets:
+		return success("secrets", b.SecretStatus())
 	default:
 		return Response{
 			OK:      false,

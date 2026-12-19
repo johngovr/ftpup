@@ -211,6 +211,18 @@ func (a *App) Snapshot() control.Snapshot {
 	return snap
 }
 
+// SecretStatus reports whether each secret-bearing environment variable the
+// daemon reads is set. It reads the process environment only, so querying it
+// never touches the state database, uploads, deletes or batch delivery, and it
+// never reveals a secret value.
+func (a *App) SecretStatus() control.SecretStatus {
+	fields := make(map[string]bool)
+	for _, v := range a.cfg.SecretVariables() {
+		fields[v.Field] = os.Getenv(v.Name) != ""
+	}
+	return control.SecretStatus{Fields: fields}
+}
+
 // beginUpload and endUpload track files a worker is transferring so the status
 // snapshot can name them.
 func (a *App) beginUpload(p string) {

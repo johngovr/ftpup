@@ -46,6 +46,10 @@ type Options struct {
 	// daemon service. When nil the panel reports process control unavailable
 	// and disables its service buttons.
 	Service service.Controller
+	// ConfigPath, when set, is the ftpup.toml the panel reads to render its
+	// 「配置」page. The panel never writes it; it loads the current file on each
+	// request so the page reflects what is on disk.
+	ConfigPath string
 	// OnReady, when set, is called with the full panel URL (bound host, port
 	// and token) once the panel is listening and has published its runtime
 	// file.

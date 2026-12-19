@@ -131,6 +131,84 @@ async function loadStatus() {
   document.getElementById("status-body").textContent = JSON.stringify(data, null, 2);
 }
 
+// TIER_LABELS renders a field's effective tier as the badge text the spec
+// defines. An unknown tier from a newer daemon falls back to its raw value.
+const TIER_LABELS = {
+  "hot": "普通",
+  "daemon-restart": "需重启守护进程",
+  "agent-restart": "需重启代理",
+  "no-op": "未生效",
+};
+
+function badge(text, className) {
+  const span = document.createElement("span");
+  span.className = "badge " + className;
+  span.textContent = text;
+  return span;
+}
+
+// secretStatusText renders a secret field's status from the daemon's report. A
+// missing daemon or variable is "未知" (unknown), never a guess from this
+// process's own environment.
+function secretStatusText(secrets, key) {
+  if (!secrets.available) return "未知";
+  const status = (secrets.fields || {})[key];
+  if (status === "set") return "已设置";
+  if (status === "unset") return "未设置";
+  return "未知";
+}
+
+// renderConfig draws the 「配置」page from the API payload: every field's current
+// value, default, effective-tier badge and input hint, plus the secret set/unset
+// fact reported by the daemon. The page never contains a plaintext secret.
+function renderConfig(data) {
+  const secrets = data.secrets || {};
+  document.getElementById("config-note").textContent =
+    secrets.available ? "" : ("口令状态：" + (secrets.reason || "未知"));
+
+  const root = document.getElementById("config-sections");
+  root.replaceChildren();
+  for (const section of data.sections || []) {
+    const heading = document.createElement("h2");
+    heading.textContent = section.title + "（" + section.name + "）";
+    root.append(heading);
+
+    const table = document.createElement("table");
+    const head = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const label of ["字段", "当前值", "默认值", "分级"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.append(th);
+    }
+    head.append(headRow);
+    table.append(head);
+
+    const tbody = document.createElement("tbody");
+    for (const field of section.fields) {
+      const tr = document.createElement("tr");
+      tr.append(text(field.key), text(field.value), text(field.default));
+
+      const tier = document.createElement("td");
+      tier.append(badge(TIER_LABELS[field.tier] || field.tier, "tier-" + field.tier));
+      if (field.secret) {
+        tier.append(document.createTextNode(" "));
+        tier.append(badge("只读(口令)", "badge-secret"));
+        tier.append(document.createTextNode(" " + secretStatusText(secrets, field.key)));
+      }
+      tr.append(tier);
+      if (field.hint) tr.title = field.hint;
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    root.append(table);
+  }
+}
+
+async function loadConfig() {
+  renderConfig(await api("/api/config"));
+}
+
 // renderControl greys the functional-control buttons out when the daemon's
 // control channel is disabled and shows why. It reuses the /api/status payload
 // already fetched by loadStatus, so the panel asks for it only once.
@@ -283,6 +361,7 @@ function showError(err) {
 loadHistory().catch(showError);
 loadStats().catch(showError);
 loadNotifications().catch(showError);
+loadConfig().catch(showError);
 // pollRuntime fetches /api/status once and renders both the live runtime area
 // and the functional-control availability, so there is no second status fetch.
 pollRuntime();

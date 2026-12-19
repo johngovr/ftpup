@@ -136,3 +136,20 @@ h2 { font-size: 0.95rem; color: var(--muted); margin: 1.25rem 0 0.6rem; }
   border-radius: 6px;
   margin: 0;
 }
+
+.badge {
+  display: inline-block;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.8em;
+  color: var(--muted);
+}
+
+.badge.tier-hot { color: #1a7f37; border-color: #1a7f37; }
+.badge.tier-daemon-restart,
+.badge.tier-agent-restart { color: #9a6700; border-color: #9a6700; }
+.badge.tier-no-op { color: #cf222e; border-color: #cf222e; }
+.badge.badge-secret { color: var(--accent); border-color: var(--accent); }
+
+#config-note { color: var(--muted); min-height: 1.2em; margin: 0 0 0.5rem; }

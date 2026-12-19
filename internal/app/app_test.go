@@ -111,6 +111,29 @@ func waitFor(t *testing.T, cond func() bool, timeout time.Duration) {
 	t.Fatal("condition not met within timeout")
 }
 
+// TestSecretStatusReportsEnvironmentPresence proves the daemon reports the
+// set/unset state of each configured secret variable from its own environment,
+// and never the value itself.
+func TestSecretStatusReportsEnvironmentPresence(t *testing.T) {
+	dir := testutil.TempDir(t)
+	cfg := testConfig(t, filepath.Join(dir, "inbox"), filepath.Join(dir, "failed"))
+	cfg.Remote.PasswordEnv = "FTPUP_TEST_FTP_PASSWORD"
+	cfg.Remote.KeyPassphraseEnv = "FTPUP_TEST_KEY_PASS"
+	fs := uploader.NewFakeFS()
+	a, _, _ := newTestApp(t, cfg, fs)
+
+	t.Setenv("FTPUP_TEST_FTP_PASSWORD", "hunter2")
+	t.Setenv("FTPUP_TEST_KEY_PASS", "")
+
+	status := a.SecretStatus()
+	if !status.Fields["remote.password_env"] {
+		t.Errorf("password_env = false, want true (variable is set)")
+	}
+	if status.Fields["remote.key_passphrase_env"] {
+		t.Errorf("key_passphrase_env = true, want false (empty counts as unset)")
+	}
+}
+
 func TestProcessUploadAndDelayedDelete(t *testing.T) {
 	dir := testutil.TempDir(t)
 	watch := filepath.Join(dir, "inbox")

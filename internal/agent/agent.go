@@ -26,6 +26,8 @@ type Options struct {
 	Token       string
 	Version     string
 	Location    *time.Location
+	// ConfigPath is the ftpup.toml the panel's 「配置」page reads.
+	ConfigPath string
 
 	// NotificationsOnly turns the panel and tray off ([ui].enabled = false), so
 	// the agent only delivers notifications. The zero value keeps the panel on,
@@ -98,14 +100,15 @@ func New(opts Options) (*Agent, error) {
 	}
 
 	webOpts := web.Options{
-		Store:    opts.Query,
-		Location: opts.Location,
-		Token:    opts.Token,
-		Version:  opts.Version,
-		Listen:   opts.Listen,
-		Log:      opts.Log,
-		Control:  opts.Control,
-		Service:  opts.Service,
+		Store:      opts.Query,
+		Location:   opts.Location,
+		Token:      opts.Token,
+		Version:    opts.Version,
+		Listen:     opts.Listen,
+		Log:        opts.Log,
+		Control:    opts.Control,
+		Service:    opts.Service,
+		ConfigPath: opts.ConfigPath,
 	}
 	if opts.AutoOpen {
 		webOpts.OnReady = func(url string) {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/johngovr/ftpup/internal/config"
 	"github.com/johngovr/ftpup/internal/control"
 	"github.com/johngovr/ftpup/internal/service"
 	"github.com/johngovr/ftpup/internal/state"
@@ -32,6 +33,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /api/notifications", s.handleNotifications)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("POST /api/control", s.handleControl)
 	mux.HandleFunc("GET /api/service", s.handleService)
 	mux.HandleFunc("POST /api/service", s.handleServiceAction)
@@ -352,6 +354,93 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleConfig serves the panel's 「配置」page: the current values, field
+// schema and effective tiers for the exposed config tables, plus each
+// secret-bearing field's set/unset status as reported by the running daemon.
+// It is read-only in ticket 01; the write endpoint arrives separately.
+//
+// The page must always render: a control failure degrades the secret status to
+// "unknown" and never fails the request, so a panel feature can never affect
+// uploads, deletes or batch delivery.
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if s.opts.ConfigPath == "" {
+		writeError(w, http.StatusServiceUnavailable, configUnavailableMessage)
+		return
+	}
+	cfg, err := config.Load(s.opts.ConfigPath)
+	if err != nil {
+		s.logf().Warnf("panel config: %v", err)
+		writeError(w, http.StatusInternalServerError, "load config failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, configResponse{
+		Sections: config.Describe(cfg),
+		Secrets:  s.secretStatus(r.Context()),
+	})
+}
+
+// configUnavailableMessage explains why the config page cannot render at all.
+const configUnavailableMessage = "配置不可用（未指定配置文件）"
+
+// secretStatusResponse reports whether each secret-bearing environment variable
+// is set, as seen by the running daemon. Available is false (with a reason) when
+// the control channel is disabled or the daemon is not running; the panel then
+// shows 「未知」 instead of guessing from its own environment.
+type secretStatusResponse struct {
+	Available bool              `json:"available"`
+	Reason    string            `json:"reason,omitempty"`
+	Fields    map[string]string `json:"fields,omitempty"`
+}
+
+// Secret presence values the panel renders as 已设置 / 未设置.
+const (
+	secretSet   = "set"
+	secretUnset = "unset"
+)
+
+// secretStatus asks the daemon which secret variables are set. Any channel
+// failure is only logged and degrades to "unknown".
+func (s *Server) secretStatus(ctx context.Context) secretStatusResponse {
+	if s.opts.Control == nil {
+		return secretStatusResponse{Available: false, Reason: controlDisabledMessage}
+	}
+	resp, err := s.opts.Control.Do(ctx, control.Secrets)
+	switch {
+	case err != nil:
+		s.logf().Debugf("panel config secrets: %v", err)
+		return secretStatusResponse{Available: false, Reason: daemonUnavailableMessage}
+	case !resp.OK:
+		return secretStatusResponse{Available: false, Reason: resp.Message}
+	}
+
+	// The control client's Data is untyped JSON; decode it back into the typed
+	// status so a fake and a real daemon behave the same.
+	raw, err := json.Marshal(resp.Data)
+	if err != nil {
+		s.logf().Warnf("panel config secrets: marshal: %v", err)
+		return secretStatusResponse{Available: false, Reason: daemonUnavailableMessage}
+	}
+	var status control.SecretStatus
+	if err := json.Unmarshal(raw, &status); err != nil {
+		s.logf().Warnf("panel config secrets: decode: %v", err)
+		return secretStatusResponse{Available: false, Reason: daemonUnavailableMessage}
+	}
+	fields := make(map[string]string, len(status.Fields))
+	for key, set := range status.Fields {
+		if set {
+			fields[key] = secretSet
+		} else {
+			fields[key] = secretUnset
+		}
+	}
+	return secretStatusResponse{Available: true, Fields: fields}
+}
+
+type configResponse struct {
+	Sections []config.Section     `json:"sections"`
+	Secrets  secretStatusResponse `json:"secrets"`
 }
 
 func intParam(q url.Values, name string, def, min, max int) (int, error) {

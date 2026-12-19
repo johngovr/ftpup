@@ -125,6 +125,7 @@ func cmdAgent(args []string) int {
 		Tray:              cfg.UI.Enabled && cfg.UI.Tray,
 		AutoOpen:          cfg.UI.Enabled && cfg.UI.OpenBrowser,
 		LogDir:            filepath.Dir(cfg.General.LogFile),
+		ConfigPath:        cfgPath,
 		Control:           ctrl,
 		Service:           service.NewController(),
 	})
