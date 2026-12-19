@@ -180,6 +180,18 @@ func TestConfigEndpointRequiresToken(t *testing.T) {
 	}
 }
 
+// TestConfigEndpointRejectsForeignOrigin pins the same-origin requirement for the
+// new endpoint: a request that carries an Origin from another site is refused even
+// with a valid token.
+func TestConfigEndpointRejectsForeignOrigin(t *testing.T) {
+	path := writePanelConfig(t)
+	srv := panelWithConfig(t, path, nil)
+	rec := do(t, srv.Handler(), http.MethodGet, "http://127.0.0.1/api/config", testToken, "127.0.0.1", "http://evil.example.com")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+}
+
 func TestConfigEndpointMissingConfigPath(t *testing.T) {
 	srv := panelWith(t, nil)
 	rec := get(t, srv, "/api/config")

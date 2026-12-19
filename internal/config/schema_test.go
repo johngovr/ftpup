@@ -16,9 +16,14 @@ var groupOneSections = map[string]any{
 }
 
 // groupOneTiers records the effective tier of every field in the exposed tables,
-// transcribed from the per-field classification in the feature material
-// (`.scratch/panel-config/material.md`). It is an independent source of truth:
-// if the schema table drifts from the spec, this test disagrees.
+// transcribed from the spec's per-field classification
+// (`.scratch/panel-config/spec.md`, "Implementation Decisions"), whose underlying
+// evidence is the per-field table in `.scratch/panel-config/material.md`. It is an
+// independent source of truth: if the schema table drifts from the spec, this test
+// disagrees.
+//
+// Note: material.md records `general.*` as read by *both* the daemon and the agent,
+// but the spec resolves them to daemon-restart; this table follows the spec.
 var groupOneTiers = map[string]Tier{
 	"general.timezone":        TierDaemonRestart,
 	"general.log_file":        TierDaemonRestart,

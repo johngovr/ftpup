@@ -30,3 +30,9 @@
     控制通道 `secrets` 往返、`App.SecretStatus()`、`GET /api/config` HTTP 契约（含口令不泄露与降级）。
 - 待人工冒烟：浏览器打开「配置」页看三组字段与 badge；守护进程停止时口令状态显示「未知」。
 - 范围说明：软校验（软警告）与 `POST /api/config` / `reload` 属后续 ticket（02–04）。
+- Review 后记（`fda3438`）：
+  - README / 示例配置里**新增 `/api/config` 端点与「配置」页**的说明按 feature 计划归 ticket **07（docs-and-permissions）**，
+    本 ticket 未改（面板在 M1 仍为只读，README「只读面板」表述不与之矛盾）。
+  - 软校验（软警告）按 ticket 边界归后续 ticket。
+  - `general.*` 的生效分级：素材（`material.md`）记录其被守护进程**与**代理共同消费，但 spec
+    （`spec.md` Implementation Decisions）将其归 `daemon-restart`；badge 模型没有「双进程」档，故 schema 依 spec。
