@@ -104,11 +104,20 @@
     </section>
 
     <section id="config" class="tab hidden">
+      <div id="config-banner" class="config-banner hidden">
+        <p id="config-banner-summary"></p>
+        <p id="config-banner-agent" class="hidden"></p>
+        <div id="config-restart" class="controls hidden">
+          <button id="config-restart-service" type="button">重启服务</button>
+          <span id="config-restart-note"></span>
+        </div>
+      </div>
       <p id="config-note" class="note">加载中…</p>
       <div id="config-warnings"></div>
       <div class="controls">
         <button id="config-save" type="button" disabled>保存</button>
         <button id="config-reload" type="button">放弃改动</button>
+        <label class="filter-toggle"><input type="checkbox" id="config-only-restart"> 只看需重启项</label>
       </div>
       <p id="config-result" class="control-result">尚无改动</p>
       <div id="config-sections"></div>

@@ -377,10 +377,13 @@ function renderConfig(data) {
 
   const root = document.getElementById("config-sections");
   root.replaceChildren();
+  hideBanner();
   for (const section of data.sections || []) {
+    const wrap = document.createElement("div");
+    wrap.className = "config-section";
     const heading = document.createElement("h2");
     heading.textContent = section.title + "（" + section.name + "）";
-    root.append(heading);
+    wrap.append(heading);
 
     const table = document.createElement("table");
     const head = document.createElement("thead");
@@ -397,6 +400,7 @@ function renderConfig(data) {
     for (const field of section.fields) {
       const rec = buildControl(field, secrets);
       const tr = document.createElement("tr");
+      tr.dataset.tier = field.tier;
       tr.append(text(field.key));
 
       const valueCell = document.createElement("td");
@@ -415,9 +419,11 @@ function renderConfig(data) {
       configState.inputs.set(field.key, rec);
     }
     table.append(tbody);
-    root.append(table);
+    wrap.append(table);
+    root.append(wrap);
   }
   refresh();
+  applyRestartFilter();
   setConfigResult(configState.dirty ? "改动未保存" : "尚无改动");
 }
 
@@ -461,9 +467,113 @@ async function saveConfig() {
       return;
     }
     const extra = data.warnings && data.warnings.length ? "（" + data.warnings.length + " 条警告）" : "";
-    setConfigResult("保存成功" + extra, "ok");
+    const editedKeys = Object.keys(edits);
     await loadConfig();
+    await applyConfigAfterSave(editedKeys, extra);
     return;
+  }
+}
+
+// applyConfigAfterSave tells the daemon to reread ftpup.toml and reports the
+// outcome in the top banner. Saving and applying are decoupled: the file is
+// already on disk, so a missing daemon or an unavailable control channel only
+// means the change takes effect at the next start — the panel never rolls the
+// file back. The agent-restart count (ui.*, notify.min_interval) is computed
+// here from the schema tiers because the reload response only covers the
+// daemon's own hot / restart-required fields.
+async function applyConfigAfterSave(editedKeys, extra) {
+  const agentKeys = editedKeys.filter((key) => fieldTier(key) === "agent-restart");
+  const agentNote = agentKeys.length > 0
+    ? "；代理字段（" + agentKeys.join("、") + "）需重启代理生效"
+    : "";
+
+  let result;
+  try {
+    result = await sendControl("reload");
+  } catch (err) {
+    hideBanner();
+    setConfigResult("已保存" + extra + "，下次启动生效（控制通道不可用：" + err.message + "）" + agentNote, "ok");
+    return;
+  }
+  if (!result.ok) {
+    hideBanner();
+    // 503 (control disabled) and 502 (channel unavailable) both mean there is
+    // no daemon to apply it now; the save stands and applies at the next start.
+    if (result.status === 503 || result.status === 502) {
+      setConfigResult("已保存" + extra + "，下次启动生效（守护进程未运行或控制通道不可用）" + agentNote, "ok");
+    } else {
+      setConfigResult("已保存" + extra + "，但配置重载失败：" + result.message + agentNote, "error");
+    }
+    return;
+  }
+  setConfigResult("保存成功" + extra, "ok");
+  const applied = result.data.applied || [];
+  const restart = result.data.restart_required || [];
+  showApplyBanner(applied.length, restart.length, agentKeys);
+}
+
+// fieldTier looks a field's effective tier up in the last rendered schema.
+function fieldTier(key) {
+  const rec = configState.inputs.get(key);
+  return rec ? rec.field.tier : "";
+}
+
+// showApplyBanner draws the top banner the spec requires after a save: how many
+// fields applied hot, how many need a daemon restart, how many need an agent
+// restart. The daemon-restart count also gates the 「重启服务」button.
+function showApplyBanner(appliedCount, restartCount, agentKeys) {
+  document.getElementById("config-banner-summary").textContent =
+    "已热生效 " + appliedCount + " 项 / 需重启守护进程 " + restartCount +
+    " 项 / 需重启代理 " + agentKeys.length + " 项";
+
+  const agentLine = document.getElementById("config-banner-agent");
+  if (agentKeys.length > 0) {
+    agentLine.textContent = "需重启代理生效：" + agentKeys.join("、");
+    agentLine.classList.remove("hidden");
+  } else {
+    agentLine.textContent = "";
+    agentLine.classList.add("hidden");
+  }
+
+  const restartRow = document.getElementById("config-restart");
+  restartRow.classList.toggle("hidden", restartCount === 0);
+  document.getElementById("config-banner").classList.remove("hidden");
+  if (restartCount > 0) {
+    refreshRestartButton().catch((err) => {
+      document.getElementById("config-restart-note").textContent =
+        "进程级控制不可用：" + err.message;
+    });
+  }
+}
+
+function hideBanner() {
+  document.getElementById("config-banner").classList.add("hidden");
+}
+
+// refreshRestartButton greys the restart button out with the reason the
+// process-level control reports when this process may not restart the service.
+async function refreshRestartButton() {
+  const button = document.getElementById("config-restart-service");
+  const note = document.getElementById("config-restart-note");
+  const data = await api("/api/service");
+  button.disabled = !data.controllable;
+  note.textContent = data.controllable ? "" : (data.reason || "进程级控制不可用");
+}
+
+// applyRestartFilter hides every field row that is not a restart-required item
+// when 「只看需重启项」 is checked, and hides a whole section once none of its
+// rows survive the filter.
+function applyRestartFilter() {
+  const only = document.getElementById("config-only-restart").checked;
+  for (const wrap of document.querySelectorAll("#config-sections .config-section")) {
+    let visible = 0;
+    for (const tr of wrap.querySelectorAll("tbody tr")) {
+      const restart = tr.dataset.tier === "daemon-restart" || tr.dataset.tier === "agent-restart";
+      const hidden = only && !restart;
+      tr.classList.toggle("hidden", hidden);
+      if (!hidden) visible++;
+    }
+    wrap.classList.toggle("hidden", visible === 0);
   }
 }
 
@@ -522,8 +632,10 @@ async function sendControl(cmd) {
   });
   const data = await res.json().catch(() => ({}));
   return {
+    status: res.status,
     ok: res.ok && data.ok !== false,
     message: data.message || data.error || ("HTTP " + res.status),
+    data: data.data || {},
   };
 }
 
@@ -561,31 +673,71 @@ async function loadService() {
     data.controllable ? "" : (data.reason || "进程级控制不可用");
 }
 
+// sendServiceAction performs one process-level action (start/stop). The panel
+// never sends one without the run's token; the server enforces the token,
+// same-origin and the controllability check.
+async function sendServiceAction(action) {
+  const res = await fetch("/api/service", {
+    method: "POST",
+    headers: { "X-FTPUP-Token": TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  const data = await res.json().catch(() => ({}));
+  return {
+    ok: res.ok && data.ok !== false,
+    message: data.message || data.error || ("HTTP " + res.status),
+  };
+}
+
 async function runService(action, label) {
   const target = document.getElementById("service-result");
   try {
-    const res = await fetch("/api/service", {
-      method: "POST",
-      headers: { "X-FTPUP-Token": TOKEN, "Content-Type": "application/json" },
-      body: JSON.stringify({ action }),
-    });
-    const data = await res.json().catch(() => ({}));
-    const ok = res.ok && data.ok !== false;
-    target.textContent = label + "：" + (ok ? "成功" : "失败") + " - " +
-      (data.message || data.error || ("HTTP " + res.status));
-    if (ok) await loadService();
+    const result = await sendServiceAction(action);
+    target.textContent = label + "：" + (result.ok ? "成功" : "失败") + " - " + result.message;
+    if (result.ok) await loadService();
   } catch (err) {
     target.textContent = label + "：错误 - " + err.message;
   }
 }
 
+// restartService restarts the daemon by reusing process-level control: a stop
+// followed by a start. The panel adds no new action; it relies on the same
+// controllability check the service endpoints already enforce.
+async function restartService() {
+  const button = document.getElementById("config-restart-service");
+  const note = document.getElementById("config-restart-note");
+  button.disabled = true;
+  note.textContent = "重启中…";
+  try {
+    const stopped = await sendServiceAction("stop");
+    if (!stopped.ok) {
+      note.textContent = "重启失败（停止）：" + stopped.message;
+      button.disabled = false;
+      return;
+    }
+    const started = await sendServiceAction("start");
+    if (!started.ok) {
+      note.textContent = "重启失败（启动）：" + started.message;
+      button.disabled = false;
+      return;
+    }
+    note.textContent = "服务已重启，需重启守护进程的改动已生效";
+    await loadService();
+  } catch (err) {
+    note.textContent = "重启错误：" + err.message;
+    button.disabled = false;
+  }
+}
+
 document.getElementById("service-start").addEventListener("click", () => runService("start", "启动服务"));
 document.getElementById("service-stop").addEventListener("click", () => runService("stop", "停止服务"));
+document.getElementById("config-restart-service").addEventListener("click", () => restartService());
 
 // The config save/revert buttons live outside the fetch helpers above so a
 // failure anywhere here can only log; it never touches uploads or batches.
 document.getElementById("config-save").addEventListener("click", () => saveConfig());
 document.getElementById("config-reload").addEventListener("click", () => loadConfig().catch(showError));
+document.getElementById("config-only-restart").addEventListener("change", applyRestartFilter);
 
 function activate(tab) {
   for (const section of document.querySelectorAll(".tab")) {

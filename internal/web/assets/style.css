@@ -154,6 +154,26 @@ h2 { font-size: 0.95rem; color: var(--muted); margin: 1.25rem 0 0.6rem; }
 
 #config-note { color: var(--muted); min-height: 1.2em; margin: 0 0 0.5rem; }
 
+/* Top banner summarising a save's apply result: how many fields took effect
+   immediately and how many need a restart. */
+.config-banner {
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  margin: 0 0 0.75rem;
+}
+
+.config-banner p { margin: 0.2rem 0; }
+#config-banner-agent { color: #9a6700; }
+#config-restart-note { color: var(--muted); }
+
+.filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--muted);
+}
+
 #config-sections input[type="text"],
 #config-sections input[type="number"],
 #config-sections select { min-width: 12rem; }
