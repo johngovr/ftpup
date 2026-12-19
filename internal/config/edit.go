@@ -26,6 +26,61 @@ func IsValidationError(err error) bool {
 	return errors.As(err, &e)
 }
 
+// writeError wraps a failure in ApplyEdits' write stage: creating the sibling
+// temporary file, writing or closing it, setting its mode, or renaming it into
+// place. Marking those lets the panel tell a write-privilege failure (403) from
+// a read failure (500), so a file it can read but not replace is not reported
+// as a missing write privilege with the wrong reason.
+type writeError struct{ err error }
+
+func (e *writeError) Error() string { return e.err.Error() }
+func (e *writeError) Unwrap() error { return e.err }
+
+// IsWriteError reports whether err came from ApplyEdits' write stage. The panel
+// maps a write-stage permission error to 403 and leaves every other failure 500.
+func IsWriteError(err error) bool {
+	var e *writeError
+	return errors.As(err, &e)
+}
+
+// preparedEdits is a validated, comment-preserving rewrite that has not touched
+// the target file yet: the new bytes, the parsed config for soft warnings and
+// the original file's permission bits.
+type preparedEdits struct {
+	edited []byte
+	cfg    *Config
+	mode   os.FileMode
+}
+
+// prepareEdits reads path, applies the point edits and validates the result with
+// the full Load rules, all in memory. It creates, writes and renames nothing, so
+// ValidateEdits can give immediate feedback even when the config's directory is
+// not writable.
+func prepareEdits(path string, edits map[string]string) (*preparedEdits, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	edited, err := applyEditsToText(src, edits)
+	if err != nil {
+		return nil, err
+	}
+
+	// Validate before the result ever reaches the target. parseConfig reuses
+	// Load's syntax, unknown-field and validate() rules, so the panel cannot
+	// accept a value the daemon would refuse.
+	cfg, err := parseConfig(edited, filepath.Dir(path))
+	if err != nil {
+		return nil, &ValidationError{err: err}
+	}
+	return &preparedEdits{edited: edited, cfg: cfg, mode: fi.Mode().Perm()}, nil
+}
+
 // Warning is an advisory message about a machine fact (a watch root that does
 // not exist, a missing archive parent). It never blocks a save; the panel shows
 // it so the operator is not surprised when the daemon starts.
@@ -56,48 +111,62 @@ func Fingerprint(path string) (string, error) {
 // The edit is validated with the full Load rules before any rename, and written
 // through a sibling temporary file plus an atomic rename, so a validation
 // failure or an I/O error leaves the original file byte-for-byte unchanged.
-// A validation failure is returned as *ValidationError.
+// A validation failure is returned as *ValidationError; a write-stage failure
+// (create/write/chmod/rename) is returned as a *writeError, which IsWriteError
+// recognises.
 func ApplyEdits(path string, edits map[string]string) error {
-	tmp, _, mode, err := stageEdits(path, edits)
+	prep, err := prepareEdits(path, edits)
 	if err != nil {
 		return err
 	}
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".ftpup-edit-*.toml")
+	if err != nil {
+		return &writeError{err: fmt.Errorf("create temp config in %s: %w", dir, err)}
+	}
+	tmpName := tmp.Name()
 	// After a successful rename the temp name no longer exists; the deferred
 	// remove is then a harmless no-op.
-	defer func() { _ = os.Remove(tmp) }()
+	defer func() { _ = os.Remove(tmpName) }()
 
-	if err := os.Chmod(tmp, mode); err != nil {
-		return fmt.Errorf("set mode on %s: %w", tmp, err)
+	if _, err := tmp.Write(prep.edited); err != nil {
+		_ = tmp.Close()
+		return &writeError{err: fmt.Errorf("write temp config %s: %w", tmpName, err)}
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("replace %s: %w", path, err)
+	if err := tmp.Close(); err != nil {
+		return &writeError{err: fmt.Errorf("close temp config %s: %w", tmpName, err)}
+	}
+	if err := os.Chmod(tmpName, prep.mode); err != nil {
+		return &writeError{err: fmt.Errorf("set mode on %s: %w", tmpName, err)}
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return &writeError{err: fmt.Errorf("replace %s: %w", path, err)}
 	}
 	return nil
 }
 
 // ValidateEdits runs exactly the same hard checks as ApplyEdits but never
 // touches the target: it lets the panel give immediate feedback while the
-// operator types. On success it returns the soft warnings of the edited
-// configuration; on a hard failure it returns the reason (and no warnings, since
-// an invalid edit has no configuration to inspect).
+// operator types, even when the config's directory is read-only. On success it
+// returns the soft warnings of the edited configuration; on a hard failure it
+// returns the reason (and no warnings, since an invalid edit has no
+// configuration to inspect).
 func ValidateEdits(path string, edits map[string]string) ([]Warning, error) {
-	tmp, cfg, _, err := stageEdits(path, edits)
-	if tmp != "" {
-		defer func() { _ = os.Remove(tmp) }()
-	}
+	prep, err := prepareEdits(path, edits)
 	if err != nil {
 		return nil, err
 	}
-	return Warnings(cfg), nil
+	return prep.cfg.Warnings(), nil
 }
 
 // Warnings reports machine facts the daemon would discover at startup: watch
 // roots that do not exist or are not directories, and an archive directory
 // whose parent is missing. They are advisory and never block a save, matching
 // the existing validate / ResolveWatchRoots「warn 不 fail」semantics.
-func Warnings(cfg *Config) []Warning {
+func (c *Config) Warnings() []Warning {
 	out := []Warning{}
-	if _, issues, err := cfg.ResolveWatchRoots(); err != nil || len(issues) > 0 {
+	if _, issues, err := c.ResolveWatchRoots(); err != nil || len(issues) > 0 {
 		for _, iss := range issues {
 			out = append(out, Warning{
 				Key:     "watch.dir",
@@ -108,7 +177,7 @@ func Warnings(cfg *Config) []Warning {
 			out = append(out, Warning{Key: "watch.dir", Message: err.Error()})
 		}
 	}
-	if dir := strings.TrimSpace(cfg.Remote.FailedDir); dir != "" {
+	if dir := strings.TrimSpace(c.Remote.FailedDir); dir != "" {
 		parent := filepath.Dir(dir)
 		if fi, err := os.Stat(parent); err != nil {
 			out = append(out, Warning{
@@ -125,53 +194,9 @@ func Warnings(cfg *Config) []Warning {
 	return out
 }
 
-// stageEdits writes the comment-preserving edit result to a sibling temporary
-// file and validates it the same way Load does. It returns the temp path, the
-// parsed config and the original file's mode; the caller renames or removes the
-// temp file. On a validation or read error the temp file is removed and "" is
-// returned.
-func stageEdits(path string, edits map[string]string) (string, *Config, os.FileMode, error) {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return "", nil, 0, fmt.Errorf("read %s: %w", path, err)
-	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		return "", nil, 0, fmt.Errorf("stat %s: %w", path, err)
-	}
-
-	edited, err := applyEditsToText(src, edits)
-	if err != nil {
-		return "", nil, 0, err
-	}
-
-	// Validate before the result ever reaches the target. parseConfig reuses
-	// Load's syntax, unknown-field and validate() rules, so the panel cannot
-	// accept a value the daemon would refuse.
-	cfg, err := parseConfig(edited, filepath.Dir(path))
-	if err != nil {
-		return "", nil, 0, &ValidationError{err: err}
-	}
-
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".ftpup-edit-*.toml")
-	if err != nil {
-		return "", nil, 0, fmt.Errorf("create temp config in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(edited); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return "", nil, 0, fmt.Errorf("write temp config %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return "", nil, 0, fmt.Errorf("close temp config %s: %w", tmpName, err)
-	}
-	return tmpName, cfg, fi.Mode().Perm(), nil
-}
-
-// rootReasonText translates the root checker's short English reason for the panel.
+// rootReasonText translates the root checker's short English reason for the
+// panel. The reason strings are the contract shared with ResolveWatchRoots in
+// roots.go (checkRoot); if that vocabulary changes, this switch must follow.
 func rootReasonText(reason string) string {
 	switch reason {
 	case "does not exist":

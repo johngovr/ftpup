@@ -229,23 +229,18 @@ function buildControl(field, secrets) {
   return rec;
 }
 
-// isDuration mirrors the Go duration grammar closely enough for an immediate
-// hint; the server re-parses it authoritatively.
-function isDuration(v) {
-  if (v === "0") return true;
-  return /^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+$/.test(v);
-}
-
-// localError is the immediate, syntax-only check (type / enum). Required and
-// range rules depend on other fields, so the server enforces them, but a value
-// that cannot even be represented is caught here before a round trip.
+// localError is the immediate, syntax-only hint. It is deliberately limited to
+// checks that cannot misfire — int and enum — where the client and the server
+// agree exactly. Duration is left to the server's authoritative
+// time.ParseDuration round trip: a client-side regex would wrongly reject forms
+// Go accepts (".5s", "-5m"). The server's validate-only reply (serverErrors) is
+// the authority for every field, so a value the daemon accepts is never blocked
+// by local validation.
 function localError(rec) {
   const v = rec.read();
   switch (rec.field.type) {
     case "int":
       return /^[+-]?\d+$/.test(v) ? "" : "必须是整数";
-    case "duration":
-      return isDuration(v) ? "" : "必须是时长，如 5m / 30s / 1h";
     case "enum":
       return (rec.field.options || []).includes(v) ? "" : "必须是：" + (rec.field.options || []).join(" / ");
     default:

@@ -116,6 +116,13 @@ type Backend interface {
 // ReloadResult reports the outcome of a config reload: the fields whose changes
 // took effect immediately and those that require a daemon restart. Keys are
 // dotted config keys, e.g. "remote.base_path".
+//
+// It covers only what the daemon itself drives. agent-restart fields (ui.*,
+// notify.min_interval) and no-op fields (remote.host_key_check, remote.passive)
+// are deliberately absent: the daemon neither applies nor restarts for them, so
+// the panel reads their tier from the config schema (GET /api/config) and
+// presents them on its own. Keeping them off the wire is what makes this a
+// faithful report of the daemon's action.
 type ReloadResult struct {
 	// Applied lists the fields a running daemon picked up right away (tier hot).
 	Applied []string `json:"applied"`

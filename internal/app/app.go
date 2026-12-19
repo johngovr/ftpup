@@ -181,7 +181,17 @@ func (a *App) SetConfigPath(path string) { a.configPath = path }
 // A read or validation failure returns an error and leaves the running config
 // untouched. The result lists, by dotted config key, the fields that applied
 // immediately (hot) and those that need a daemon restart (daemon-restart); agent
-// and no-op fields are neither, since the daemon does not drive them.
+// and no-op fields are neither, since the daemon does not drive them. The panel
+// presents the agent-restart and no-op tiers itself from the config schema, so
+// the wire payload stays a faithful report of what the daemon actually did.
+//
+// watch.* is daemon-restart, but Reload replaces the whole in-memory config
+// while the scanner keeps the roots it was built with. Path mapping
+// (remotePathIn / archiveRelative) reads a.config().Watch.Roots() live, so it
+// immediately sees the new roots while scanning still uses the old ones: a
+// watch.* change is half-applied until the daemon restarts. That is the
+// documented "replace the config, do not rebuild the snapshotted objects"
+// semantics, not a bug, and the panel marks watch.* daemon-restart.
 func (a *App) Reload() (control.ReloadResult, error) {
 	if a.configPath == "" {
 		return control.ReloadResult{}, errors.New("config path is not set; cannot reload")
@@ -480,13 +490,14 @@ func (a *App) Run(ctx context.Context) error {
 			return
 		}
 		mailAttempts++
+		cfg := a.config()
 		batch := mailer.Batch{
 			Seq:           seq + 1,
 			Items:         items,
 			Warnings:      a.warningSnapshot(),
 			PendingDelete: len(deletes),
-			RemoteURL:     a.config().RemoteURL(),
-			CSV:           a.config().Report.CSVAttachment,
+			RemoteURL:     cfg.RemoteURL(),
+			CSV:           cfg.Report.CSVAttachment,
 		}
 		a.log.Debugf("report build batch seq=%d items=%d deletes=%d warnings=%d", batch.Seq, len(items), len(deletes), len(batch.Warnings))
 		select {
@@ -503,10 +514,11 @@ func (a *App) Run(ctx context.Context) error {
 
 	a.processDeletes(a.clock.Now())
 	a.pruneHistory()
+	cfg := a.config()
 	pendingAtStart := a.pendingReportLen()
-	a.log.Debugf("report pending at startup count=%d batch_size=%d", pendingAtStart, a.config().Report.BatchSize)
-	if pendingAtStart >= a.config().Report.BatchSize {
-		a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", pendingAtStart, a.config().Report.BatchSize)
+	a.log.Debugf("report pending at startup count=%d batch_size=%d", pendingAtStart, cfg.Report.BatchSize)
+	if pendingAtStart >= cfg.Report.BatchSize {
+		a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", pendingAtStart, cfg.Report.BatchSize)
 		triggerMail()
 	}
 
@@ -537,8 +549,9 @@ func (a *App) Run(ctx context.Context) error {
 			delete(inflight, r.path)
 			a.handleResult(r)
 			lastActivity = a.clock.Now()
-			if n := a.pendingReportLen(); n >= a.config().Report.BatchSize {
-				a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", n, a.config().Report.BatchSize)
+			cfg := a.config()
+			if n := a.pendingReportLen(); n >= cfg.Report.BatchSize {
+				a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", n, cfg.Report.BatchSize)
 				triggerMail()
 			}
 		case <-deleteTicker.C:
@@ -609,6 +622,9 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 	mailReqs chan mailer.Batch, mailResults chan error, pendingMail *bool, pendingMaxID *int64,
 	inFlightBatch *mailer.Batch) {
 
+	// One snapshot for the whole shutdown flush so its decision and the batch
+	// it builds come from the same config generation.
+	cfg := a.config()
 	a.log.Debugf("shutdown begin: stop accepting jobs")
 	close(jobs)
 
@@ -639,7 +655,7 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 	scanWG.Wait()
 	a.log.Debugf("shutdown: workers drained")
 
-	if a.config().Report.FlushOnShutdown {
+	if cfg.Report.FlushOnShutdown {
 		if *pendingMail {
 			a.log.Debugf("shutdown flush: waiting for in-flight batch")
 			select {
@@ -676,8 +692,8 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 					Items:         items,
 					Warnings:      a.warningSnapshot(),
 					PendingDelete: len(deletes),
-					RemoteURL:     a.config().RemoteURL(),
-					CSV:           a.config().Report.CSVAttachment,
+					RemoteURL:     cfg.RemoteURL(),
+					CSV:           cfg.Report.CSVAttachment,
 				}
 				if err := a.mail.Send(batch); err != nil {
 					a.log.Errorf("final batch mail failed: %v", err)
@@ -756,6 +772,10 @@ func (a *App) worker(ctx context.Context, jobs <-chan string, results chan<- res
 }
 
 func (a *App) process(ctx context.Context, t uploader.Target, local string) result {
+	// One snapshot for the whole upload decision so a concurrent Reload cannot
+	// mix a retry count from one config with a backoff or base path from the
+	// next.
+	cfg := a.config()
 	info, err := os.Stat(local)
 	if err != nil {
 		// File vanished before upload; nothing to report.
@@ -763,29 +783,29 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 		return result{path: local}
 	}
 	start := a.clock.Now()
-	remote := a.remotePath(local)
+	remote := a.remotePathIn(cfg, local)
 	a.log.Debugf("process start local=%s size=%d mtime=%s remote=%s",
 		local, info.Size(), info.ModTime().Format(time.RFC3339), remote)
 	var status state.Status
 	var lastErr error
 	attempts := 0
 
-	for attempts <= a.config().Remote.Retries {
+	for attempts <= cfg.Remote.Retries {
 		if attempts > 0 {
 			idx := attempts - 1
-			if idx >= len(a.config().Remote.RetryBackoffDurations) {
-				idx = len(a.config().Remote.RetryBackoffDurations) - 1
+			if idx >= len(cfg.Remote.RetryBackoffDurations) {
+				idx = len(cfg.Remote.RetryBackoffDurations) - 1
 			}
-			delay := a.config().Remote.RetryBackoffDurations[idx]
-			a.log.Debugf("retry %s in %s (attempt %d/%d)", local, delay, attempts+1, a.config().Remote.Retries+1)
+			delay := cfg.Remote.RetryBackoffDurations[idx]
+			a.log.Debugf("retry %s in %s (attempt %d/%d)", local, delay, attempts+1, cfg.Remote.Retries+1)
 			if !sleepCtx(ctx, delay) {
 				a.log.Debugf("retry backoff interrupted local=%s; abandon", local)
 				return result{path: local, aborted: true}
 			}
 		}
 		attempts++
-		a.log.Debugf("upload attempt begin local=%s remote=%s attempt=%d/%d", local, remote, attempts, a.config().Remote.Retries+1)
-		status, lastErr = a.attempt(ctx, t, local, remote, info)
+		a.log.Debugf("upload attempt begin local=%s remote=%s attempt=%d/%d", local, remote, attempts, cfg.Remote.Retries+1)
+		status, lastErr = a.attempt(ctx, cfg, t, local, remote, info)
 		if lastErr == nil {
 			break
 		}
@@ -793,7 +813,7 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 			a.log.Debugf("upload interrupted local=%s attempt=%d reason=%v", local, attempts, ctx.Err())
 			return result{path: local, aborted: true}
 		}
-		a.log.Warnf("upload %s attempt %d/%d failed: %v", local, attempts, a.config().Remote.Retries+1, lastErr)
+		a.log.Warnf("upload %s attempt %d/%d failed: %v", local, attempts, cfg.Remote.Retries+1, lastErr)
 	}
 
 	if lastErr == nil {
@@ -808,7 +828,7 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 				ModTime:    info.ModTime(),
 				Status:     status,
 				RemotePath: remote,
-				Target:     a.config().RemoteURL(),
+				Target:     cfg.RemoteURL(),
 				StartedAt:  start,
 				FinishedAt: a.clock.Now(),
 				Attempts:   attempts,
@@ -818,7 +838,7 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 
 	a.log.Debugf("process failed local=%s attempts=%d elapsed=%s error=%v",
 		local, attempts, a.clock.Now().Sub(start).Round(time.Millisecond), lastErr)
-	dest, moveErr := a.moveToFailed(local)
+	dest, moveErr := a.moveToFailed(cfg, local)
 	if moveErr != nil {
 		a.log.Errorf("failed to move %s to failed dir: %v; leaving in place", local, moveErr)
 		return result{path: local, moveFailed: true, reconnect: true}
@@ -833,7 +853,7 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 			ModTime:    info.ModTime(),
 			Status:     state.StatusFailed,
 			RemotePath: remote,
-			Target:     a.config().RemoteURL(),
+			Target:     cfg.RemoteURL(),
 			StartedAt:  start,
 			FinishedAt: a.clock.Now(),
 			Attempts:   attempts,
@@ -843,12 +863,12 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 	}
 }
 
-func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote string, info os.FileInfo) (state.Status, error) {
+func (a *App) attempt(ctx context.Context, cfg *config.Config, t uploader.Target, local, remote string, info os.FileInfo) (state.Status, error) {
 	rf, err := t.Stat(ctx, remote)
 	if err == nil {
 		sameSize := rf.Size == info.Size()
 		sameTime := !rf.ModTime.IsZero() &&
-			absDuration(rf.ModTime.Sub(info.ModTime())) <= a.config().Remote.MTIMETolerance()
+			absDuration(rf.ModTime.Sub(info.ModTime())) <= cfg.Remote.MTIMETolerance()
 		a.log.Debugf("remote stat %s: size=%d mtime=%s (local size=%d mtime=%s dt=%s)",
 			remote, rf.Size, rf.ModTime.Format(time.RFC3339), info.Size(), info.ModTime().Format(time.RFC3339),
 			rf.ModTime.Sub(info.ModTime()).Round(time.Millisecond))
@@ -856,12 +876,12 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 			a.log.Debugf("remote %s: same size/mtime; skipped_same", remote)
 			return state.StatusSkippedSame, nil
 		}
-		if a.config().Remote.ExistPolicy == "skip" {
+		if cfg.Remote.ExistPolicy == "skip" {
 			a.log.Debugf("remote %s: exists; skipped_exists", remote)
 			return state.StatusSkippedExists, nil
 		}
 		a.log.Debugf("remote %s: differs; overwrite", remote)
-		if err := a.upload(ctx, t, local, remote, info.Size()); err != nil {
+		if err := a.upload(ctx, cfg, t, local, remote, info.Size()); err != nil {
 			return "", err
 		}
 		return state.StatusOverwritten, nil
@@ -871,19 +891,19 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 		return "", err
 	}
 	a.log.Debugf("remote %s: not found; upload as new", remote)
-	if err := a.upload(ctx, t, local, remote, info.Size()); err != nil {
+	if err := a.upload(ctx, cfg, t, local, remote, info.Size()); err != nil {
 		return "", err
 	}
 	return state.StatusOK, nil
 }
 
-func (a *App) upload(ctx context.Context, t uploader.Target, local, remote string, size int64) error {
+func (a *App) upload(ctx context.Context, cfg *config.Config, t uploader.Target, local, remote string, size int64) error {
 	a.log.Debugf("upload begin local=%s remote=%s size=%d atomic=%t stall=%s",
-		local, remote, size, a.config().Remote.AtomicUpload, a.config().Remote.StallTimeout())
+		local, remote, size, cfg.Remote.AtomicUpload, cfg.Remote.StallTimeout())
 	return t.Upload(ctx, local, remote, uploader.UploadOptions{
 		Size:         size,
-		Atomic:       a.config().Remote.AtomicUpload,
-		StallTimeout: a.config().Remote.StallTimeout(),
+		Atomic:       cfg.Remote.AtomicUpload,
+		StallTimeout: cfg.Remote.StallTimeout(),
 	})
 }
 
@@ -900,8 +920,11 @@ func (a *App) handleResult(r result) {
 	if r.item.Path == "" {
 		return
 	}
+	// One snapshot for the delete decision and the notification that follows,
+	// so both use the same config generation.
+	cfg := a.config()
 	var deleteAt *time.Time
-	if a.config().Delete.Enabled {
+	if cfg.Delete.Enabled {
 		switch r.item.Status {
 		case state.StatusOK, state.StatusOverwritten, state.StatusSkippedSame:
 			// Only delete when the remote copy is known to be our content.
@@ -911,26 +934,27 @@ func (a *App) handleResult(r result) {
 	}
 	if deleteAt != nil {
 		a.log.Debugf("schedule delete local=%s delete_at=%s after=%s",
-			r.item.Path, deleteAt.Format(time.RFC3339), a.config().Delete.AfterUpload.D())
+			r.item.Path, deleteAt.Format(time.RFC3339), cfg.Delete.AfterUpload.D())
 	}
 	if err := a.store.RecordResult(r.item, deleteAt); err != nil {
 		a.log.Errorf("record result for %s: %v", r.item.Path, err)
 		a.log.Debugf("rearm local=%s reason=record result failed", r.item.Path)
 		a.scan.Rearm(r.path)
 	} else {
-		a.emitFileNotification(r.item)
+		a.emitFileNotification(cfg, r.item)
 		a.log.Debugf("record result local=%s status=%s delete_scheduled=%t",
 			r.item.Path, r.item.Status, deleteAt != nil)
 	}
 }
 
 // emitFileNotification records a per-file notification event. Notifications are
-// a side channel: a failure here never affects the upload outcome.
-func (a *App) emitFileNotification(item state.ReportItem) {
-	if !a.config().Notify.WantsEvent(state.NotificationFile) {
+// a side channel: a failure here never affects the upload outcome. cfg is the
+// caller's snapshot so the event decision matches the rest of the operation.
+func (a *App) emitFileNotification(cfg *config.Config, item state.ReportItem) {
+	if !cfg.Notify.WantsEvent(state.NotificationFile) {
 		return
 	}
-	if notify.IsSkipped(item.Status) && !a.config().Notify.IncludeSkipped {
+	if notify.IsSkipped(item.Status) && !cfg.Notify.IncludeSkipped {
 		return
 	}
 	n := notify.NewFileEvent(item, a.clock.Now())
@@ -950,29 +974,39 @@ func (a *App) emitBatchNotification(seq int, items []state.ReportItem, pendingDe
 	}
 }
 
+// remotePath maps a local file to its remote path using the current config. It
+// is the read-only entry point; callers inside one upload decision use
+// remotePathIn with their own snapshot.
 func (a *App) remotePath(local string) string {
-	if !a.config().Remote.PreserveRelativePath {
-		return path.Join(a.config().Remote.BasePath, filepath.Base(local))
+	return a.remotePathIn(a.config(), local)
+}
+
+// remotePathIn maps a local file to its remote path under one config snapshot,
+// so a single decision cannot mix a preserve flag from one generation with a
+// base path from another.
+func (a *App) remotePathIn(cfg *config.Config, local string) string {
+	if !cfg.Remote.PreserveRelativePath {
+		return path.Join(cfg.Remote.BasePath, filepath.Base(local))
 	}
-	return path.Join(a.config().Remote.BasePath, filepath.ToSlash(a.relativeToRoot(local)))
+	return path.Join(cfg.Remote.BasePath, filepath.ToSlash(a.relativeToRoot(cfg, local)))
 }
 
 // archiveRelative returns the path a failed file keeps under failed_dir. It
 // mirrors the upload layout: the relative subpath is preserved only when
 // preserve_relative_path is on, otherwise the file is archived by name so the
 // archive matches where the upload would have landed.
-func (a *App) archiveRelative(local string) string {
-	if !a.config().Remote.PreserveRelativePath {
+func (a *App) archiveRelative(cfg *config.Config, local string) string {
+	if !cfg.Remote.PreserveRelativePath {
 		return filepath.Base(local)
 	}
-	return a.relativeToRoot(local)
+	return a.relativeToRoot(cfg, local)
 }
 
 // relativeToRoot returns local's path relative to the watch root that contains
 // it. When no root contains local, it falls back to the base name so callers
 // never produce escaping paths such as "../x".
-func (a *App) relativeToRoot(local string) string {
-	for _, root := range a.config().Watch.Roots() {
+func (a *App) relativeToRoot(cfg *config.Config, local string) string {
+	for _, root := range cfg.Watch.Roots() {
 		rel, err := filepath.Rel(root, local)
 		if err != nil {
 			continue
@@ -988,9 +1022,9 @@ func (a *App) relativeToRoot(local string) string {
 	return filepath.Base(local)
 }
 
-func (a *App) moveToFailed(local string) (string, error) {
-	rel := a.archiveRelative(local)
-	dest := filepath.Join(a.config().Remote.FailedDir, rel)
+func (a *App) moveToFailed(cfg *config.Config, local string) (string, error) {
+	rel := a.archiveRelative(cfg, local)
+	dest := filepath.Join(cfg.Remote.FailedDir, rel)
 	a.log.Debugf("move to failed begin src=%s dest=%s", local, dest)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		a.log.Debugf("move to failed: mkdir %s failed: %v", filepath.Dir(dest), err)
@@ -1047,7 +1081,10 @@ func copyFile(src, dst string) error {
 }
 
 func (a *App) processDeletes(now time.Time) {
-	if !a.config().Delete.Enabled {
+	// One snapshot for the whole delete pass so the enable switch, the age
+	// threshold and the retry interval cannot come from two generations.
+	cfg := a.config()
+	if !cfg.Delete.Enabled {
 		return
 	}
 	pending, err := a.store.PendingDeletes()
@@ -1056,11 +1093,11 @@ func (a *App) processDeletes(now time.Time) {
 		return
 	}
 	for _, pd := range pending {
-		if now.Sub(pd.UploadedAt) < a.config().Delete.AfterUpload.D() {
+		if now.Sub(pd.UploadedAt) < cfg.Delete.AfterUpload.D() {
 			continue
 		}
 		if last, ok := a.lastDeleteTry[pd.Path]; ok &&
-			now.Sub(last) < a.config().Delete.RetryInterval.D() {
+			now.Sub(last) < cfg.Delete.RetryInterval.D() {
 			continue
 		}
 		if _, err := os.Stat(pd.Path); err != nil {
@@ -1083,7 +1120,7 @@ func (a *App) processDeletes(now time.Time) {
 			if ierr := a.store.IncrementDeleteAttempts(pd.Path); ierr != nil {
 				a.log.Errorf("increment delete attempts %s: %v", pd.Path, ierr)
 			}
-			a.log.Debugf("delete retry local=%s in=%s attempts=%d", pd.Path, a.config().Delete.RetryInterval.D(), pd.Attempts+1)
+			a.log.Debugf("delete retry local=%s in=%s attempts=%d", pd.Path, cfg.Delete.RetryInterval.D(), pd.Attempts+1)
 			a.addWarning(fmt.Sprintf("删除失败 %s: %v", pd.Path, err))
 			a.log.Warnf("delete %s failed: %v", pd.Path, err)
 			continue

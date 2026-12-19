@@ -222,6 +222,89 @@ func TestConfigSavePermissionDenied(t *testing.T) {
 	}
 }
 
+// TestConfigSaveReadErrorIs500NotForbidden pins the failure classification the
+// review called out: a read/IO failure (the file is missing here, the panel can
+// never read it) is a 500 with a fixed message, not the 403 "no write
+// privilege" and never the raw OS error carrying the path.
+func TestConfigSaveReadErrorIs500NotForbidden(t *testing.T) {
+	dir := testutil.TempDir(t)
+	path := filepath.Join(dir, "missing.toml")
+	srv := panelWithConfig(t, path, nil)
+
+	rec := postJSON(t, srv, "/api/config", testToken,
+		`{"force":true,"edits":{"remote.host":"x"}}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (body %s)", rec.Code, rec.Body.String())
+	}
+	body := decode[errorBody](t, rec)
+	if body.Error != "save config failed" {
+		t.Fatalf("error = %q, want the fixed %q", body.Error, "save config failed")
+	}
+	for _, leak := range []string{dir, path, "no such file", "permission denied"} {
+		if strings.Contains(body.Error, leak) {
+			t.Fatalf("500 message leaked %q: %s", leak, body.Error)
+		}
+	}
+}
+
+// TestConfigValidateOnlyReadErrorIs500WithoutPath covers the immediate-feedback
+// path's failure classification: only a *validation* failure may come back as a
+// readable 200; a read/IO failure is a fixed 500 that never leaks the path.
+func TestConfigValidateOnlyReadErrorIs500WithoutPath(t *testing.T) {
+	dir := testutil.TempDir(t)
+	path := filepath.Join(dir, "missing.toml")
+	srv := panelWithConfig(t, path, nil)
+
+	rec := postJSON(t, srv, "/api/config", testToken,
+		`{"validate_only":true,"edits":{"remote.host":"x"}}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (body %s)", rec.Code, rec.Body.String())
+	}
+	body := decode[errorBody](t, rec)
+	if body.Error != "load config failed" {
+		t.Fatalf("error = %q, want the fixed %q", body.Error, "load config failed")
+	}
+	for _, leak := range []string{dir, path, "no such file", "permission denied"} {
+		if strings.Contains(body.Error, leak) {
+			t.Fatalf("500 message leaked %q: %s", leak, body.Error)
+		}
+	}
+}
+
+// TestConfigSaveReadPermissionIs500NotForbidden pins the other half of the
+// classification: a file the panel may not *read* (permission denied on open)
+// must not be reported as "no write privilege". It is a server-side 500 with a
+// fixed message, never the raw OS error or the path.
+func TestConfigSaveReadPermissionIs500NotForbidden(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses file permissions")
+	}
+	dir := testutil.TempDir(t)
+	path := filepath.Join(dir, "ftpup.toml")
+	if err := os.WriteFile(path, []byte("[remote]\n"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	srv := panelWithConfig(t, path, nil)
+
+	// force skips the pre-save fingerprint read so the failure happens in the
+	// read inside ApplyEdits, isolating the read-vs-write distinction.
+	rec := postJSON(t, srv, "/api/config", testToken,
+		`{"force":true,"edits":{"remote.host":"x"}}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (body %s)", rec.Code, rec.Body.String())
+	}
+	body := decode[errorBody](t, rec)
+	if body.Error != "save config failed" {
+		t.Fatalf("error = %q, want the fixed %q", body.Error, "save config failed")
+	}
+	for _, leak := range []string{dir, path, "permission denied"} {
+		if strings.Contains(body.Error, leak) {
+			t.Fatalf("500 message leaked %q: %s", leak, body.Error)
+		}
+	}
+}
+
 // TestConfigSaveRequiresTokenAndOrigin keeps the write endpoint behind the same
 // security as the rest of the panel.
 func TestConfigSaveRequiresTokenAndOrigin(t *testing.T) {

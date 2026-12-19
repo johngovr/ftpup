@@ -375,22 +375,28 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := config.Load(s.opts.ConfigPath)
 	if err != nil {
-		s.logf().Warnf("panel config: %v", err)
-		writeError(w, http.StatusInternalServerError, "load config failed")
+		s.configLoadFailed(w, "load", err)
 		return
 	}
 	fp, err := config.Fingerprint(s.opts.ConfigPath)
 	if err != nil {
-		s.logf().Warnf("panel config fingerprint: %v", err)
-		writeError(w, http.StatusInternalServerError, "load config failed")
+		s.configLoadFailed(w, "fingerprint", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, configResponse{
 		Sections:    config.Describe(cfg),
 		Secrets:     s.secretStatus(r.Context()),
-		Warnings:    config.Warnings(cfg),
+		Warnings:    cfg.Warnings(),
 		Fingerprint: fp,
 	})
+}
+
+// configLoadFailed logs a config read failure and replies with a fixed,
+// path-free 500 message. The raw error (which carries the file path and the OS
+// detail) is only logged, never relayed to the browser.
+func (s *Server) configLoadFailed(w http.ResponseWriter, what string, err error) {
+	s.logf().Warnf("panel config %s: %v", what, err)
+	writeError(w, http.StatusInternalServerError, "load config failed")
 }
 
 // handleConfigSave applies the panel's edits to ftpup.toml. It is POST-only
@@ -421,11 +427,20 @@ func (s *Server) handleConfigSave(w http.ResponseWriter, r *http.Request) {
 
 	if req.ValidateOnly {
 		warnings, err := config.ValidateEdits(s.opts.ConfigPath, req.Edits)
-		if err != nil {
+		if err == nil {
+			writeJSON(w, http.StatusOK, configSaveResponse{OK: true, Warnings: warnings})
+			return
+		}
+		// A validation failure is the only class whose reason the browser may
+		// see; it names a config field and carries no filesystem path. Any
+		// other failure (read, stat, permissions) is a server-side problem:
+		// log it and return a fixed message so the path never reaches the
+		// browser.
+		if config.IsValidationError(err) {
 			writeJSON(w, http.StatusOK, configSaveResponse{OK: false, Message: err.Error(), Warnings: warnings})
 			return
 		}
-		writeJSON(w, http.StatusOK, configSaveResponse{OK: true, Warnings: warnings})
+		s.configLoadFailed(w, "validate", err)
 		return
 	}
 
@@ -440,8 +455,7 @@ func (s *Server) handleConfigSave(w http.ResponseWriter, r *http.Request) {
 	if !req.Force {
 		current, err := config.Fingerprint(s.opts.ConfigPath)
 		if err != nil {
-			s.logf().Warnf("panel config save fingerprint: %v", err)
-			writeError(w, http.StatusInternalServerError, "load config failed")
+			s.configLoadFailed(w, "save fingerprint", err)
 			return
 		}
 		if req.Fingerprint == "" || req.Fingerprint != current {
@@ -456,7 +470,10 @@ func (s *Server) handleConfigSave(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case config.IsValidationError(err):
 			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, fs.ErrPermission):
+		case config.IsWriteError(err) && errors.Is(err, fs.ErrPermission):
+			// Only a write-stage permission failure is "no write privilege".
+			// A read/stat permission failure is a server-side problem and
+			// falls through to the fixed 500 below.
 			writeError(w, http.StatusForbidden, configPermissionMessage)
 		default:
 			writeError(w, http.StatusInternalServerError, "save config failed")

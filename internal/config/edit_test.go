@@ -178,6 +178,50 @@ func TestValidateEditsDoesNotWrite(t *testing.T) {
 	}
 }
 
+// TestValidateEditsReadOnlyDirStillValidates pins the key property of the
+// immediate-validation path: it validates entirely in memory, so a config
+// directory the operator cannot write (the documented /etc/ftpup case) still
+// yields the soft warnings instead of failing at a temp-file create, and leaves
+// no temp file behind.
+func TestValidateEditsReadOnlyDirStillValidates(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses directory permissions")
+	}
+	dir := testutil.TempDir(t)
+	missing := filepath.Join(dir, "no-such-inbox")
+	body := "[watch]\ndir = \"" + filepath.ToSlash(missing) + "\"\n" +
+		"[remote]\nhost = \"h\"\nuser = \"u\"\nbase_path = \"/\"\n"
+	path := filepath.Join(dir, "ftpup.toml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := readFile(t, path)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	warnings, err := ValidateEdits(path, map[string]string{"remote.host": "ok.example.com"})
+	if err != nil {
+		t.Fatalf("ValidateEdits in a read-only dir: %v", err)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("expected the missing watch root to be reported as a soft warning")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "ftpup.toml" {
+			t.Fatalf("ValidateEdits left a file behind: %s", e.Name())
+		}
+	}
+	if readFile(t, path) != before {
+		t.Fatal("ValidateEdits wrote the file")
+	}
+}
+
 // TestFingerprintTracksContent pins the external-change detector.
 func TestFingerprintTracksContent(t *testing.T) {
 	path, _ := validEditable(t)
@@ -216,7 +260,7 @@ func TestWarningsReportMachineFacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	warnings := Warnings(cfg)
+	warnings := cfg.Warnings()
 	if len(warnings) == 0 {
 		t.Fatal("expected soft warnings for a missing watch root and archive parent")
 	}
