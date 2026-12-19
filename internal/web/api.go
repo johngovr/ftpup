@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,6 +36,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET /api/notifications", s.handleNotifications)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/config", s.handleConfig)
+	mux.HandleFunc("POST /api/config", s.handleConfigSave)
 	mux.HandleFunc("POST /api/control", s.handleControl)
 	mux.HandleFunc("GET /api/service", s.handleService)
 	mux.HandleFunc("POST /api/service", s.handleServiceAction)
@@ -358,8 +361,9 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 
 // handleConfig serves the panel's 「配置」page: the current values, field
 // schema and effective tiers for the exposed config tables, plus each
-// secret-bearing field's set/unset status as reported by the running daemon.
-// It is read-only in ticket 01; the write endpoint arrives separately.
+// secret-bearing field's set/unset status as reported by the running daemon,
+// the soft machine-fact warnings and the file fingerprint the save endpoint
+// expects back.
 //
 // The page must always render: a control failure degrades the secret status to
 // "unknown" and never fails the request, so a panel feature can never affect
@@ -375,11 +379,107 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "load config failed")
 		return
 	}
+	fp, err := config.Fingerprint(s.opts.ConfigPath)
+	if err != nil {
+		s.logf().Warnf("panel config fingerprint: %v", err)
+		writeError(w, http.StatusInternalServerError, "load config failed")
+		return
+	}
 	writeJSON(w, http.StatusOK, configResponse{
-		Sections: config.Describe(cfg),
-		Secrets:  s.secretStatus(r.Context()),
+		Sections:    config.Describe(cfg),
+		Secrets:     s.secretStatus(r.Context()),
+		Warnings:    config.Warnings(cfg),
+		Fingerprint: fp,
 	})
 }
+
+// handleConfigSave applies the panel's edits to ftpup.toml. It is POST-only
+// (the route pattern enforces that), requires the run's token and a same-origin
+// request (both enforced by security), and never lets a panel failure touch
+// uploads, deletes or batch delivery.
+//
+// Status codes distinguish the failure classes the operator cares about: 400
+// for an invalid edit (the file is untouched), 409 for a file changed under us
+// (never a silent overwrite), 403 for a missing write privilege. When
+// validate_only is set the edit is checked without writing, so the panel can
+// give immediate feedback while the operator types.
+func (s *Server) handleConfigSave(w http.ResponseWriter, r *http.Request) {
+	if s.opts.ConfigPath == "" {
+		writeError(w, http.StatusServiceUnavailable, configUnavailableMessage)
+		return
+	}
+	var req struct {
+		Edits        map[string]string `json:"edits"`
+		Fingerprint  string            `json:"fingerprint"`
+		Force        bool              `json:"force"`
+		ValidateOnly bool              `json:"validate_only"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid config request")
+		return
+	}
+
+	if req.ValidateOnly {
+		warnings, err := config.ValidateEdits(s.opts.ConfigPath, req.Edits)
+		if err != nil {
+			writeJSON(w, http.StatusOK, configSaveResponse{OK: false, Message: err.Error(), Warnings: warnings})
+			return
+		}
+		writeJSON(w, http.StatusOK, configSaveResponse{OK: true, Warnings: warnings})
+		return
+	}
+
+	if len(req.Edits) == 0 {
+		writeJSON(w, http.StatusOK, configSaveResponse{OK: true, Message: "没有改动"})
+		return
+	}
+
+	// Detect an external edit before writing. A missing expected fingerprint is
+	// treated as stale so the browser must re-read the file before saving; only
+	// an explicit confirmation (force) may overwrite.
+	if !req.Force {
+		current, err := config.Fingerprint(s.opts.ConfigPath)
+		if err != nil {
+			s.logf().Warnf("panel config save fingerprint: %v", err)
+			writeError(w, http.StatusInternalServerError, "load config failed")
+			return
+		}
+		if req.Fingerprint == "" || req.Fingerprint != current {
+			writeError(w, http.StatusConflict, configConflictMessage)
+			return
+		}
+	}
+
+	if err := config.ApplyEdits(s.opts.ConfigPath, req.Edits); err != nil {
+		// Log the detail; relay a readable, non-sensitive message to the panel.
+		s.logf().Warnf("panel config save: %v", err)
+		switch {
+		case config.IsValidationError(err):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, fs.ErrPermission):
+			writeError(w, http.StatusForbidden, configPermissionMessage)
+		default:
+			writeError(w, http.StatusInternalServerError, "save config failed")
+		}
+		return
+	}
+
+	fp, err := config.Fingerprint(s.opts.ConfigPath)
+	if err != nil {
+		s.logf().Warnf("panel config save fingerprint: %v", err)
+		writeError(w, http.StatusInternalServerError, "save config failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, configSaveResponse{OK: true, Message: "已保存", Fingerprint: fp})
+}
+
+// configConflictMessage tells the operator the file changed under the panel and
+// that a confirmation is required, so the panel never silently overwrites.
+const configConflictMessage = "配置文件已被外部修改，请刷新后确认覆盖"
+
+// configPermissionMessage explains a write-privilege failure without leaking
+// the raw OS error (which may contain a path), matching the service endpoints.
+const configPermissionMessage = "无写入权限，无法保存配置（配置文件可能属于服务账户或 root）"
 
 // configUnavailableMessage explains why the config page cannot render at all.
 const configUnavailableMessage = "配置不可用（未指定配置文件）"
@@ -439,8 +539,20 @@ func (s *Server) secretStatus(ctx context.Context) secretStatusResponse {
 }
 
 type configResponse struct {
-	Sections []config.Section     `json:"sections"`
-	Secrets  secretStatusResponse `json:"secrets"`
+	Sections    []config.Section     `json:"sections"`
+	Secrets     secretStatusResponse `json:"secrets"`
+	Warnings    []config.Warning     `json:"warnings,omitempty"`
+	Fingerprint string               `json:"fingerprint"`
+}
+
+// configSaveResponse reports the result of a save or a validate-only request.
+// Errors carries the human-readable reason; the HTTP status carries the class
+// (400 invalid, 403 no privilege, 409 external change).
+type configSaveResponse struct {
+	OK          bool             `json:"ok"`
+	Message     string           `json:"message,omitempty"`
+	Warnings    []config.Warning `json:"warnings,omitempty"`
+	Fingerprint string           `json:"fingerprint,omitempty"`
 }
 
 func intParam(q url.Values, name string, def, min, max int) (int, error) {

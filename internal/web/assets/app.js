@@ -1,7 +1,8 @@
 "use strict";
 
-// The panel is read-only. It reads its one-time token from the URL the agent
-// opened and sends it as a header on every API call.
+// The panel talks to the local agent only. It reads its one-time token from the
+// URL the agent opened and sends it as a header on every API call, including the
+// config write.
 const TOKEN = new URLSearchParams(location.search).get("token") || "";
 
 async function api(path) {
@@ -158,13 +159,221 @@ function secretStatusText(secrets, key) {
   return "未知";
 }
 
-// renderConfig draws the 「配置」page from the API payload: every field's current
-// value, default, effective-tier badge and input hint, plus the secret set/unset
-// fact reported by the daemon. The page never contains a plaintext secret.
+// configState holds the 「配置」page's editing session: the fingerprint the last
+// GET returned, one editable record per field, and the server-side per-field
+// errors from a validate-only round trip. A page reload or a save rebuilds it.
+const configState = { fingerprint: "", inputs: new Map(), serverErrors: new Map(), dirty: false, timer: null };
+
+function errorSpan() {
+  const span = document.createElement("span");
+  span.className = "field-error";
+  return span;
+}
+
+// buildControl returns the editing record for one field: the control element
+// chosen by the field's schema type, a read() that yields the string the API
+// expects, and the inline error element. It never builds a control for a secret
+// *value* — only the ordinary variable-name field, marked secret.
+function buildControl(field, secrets) {
+  const rec = { field, errorEl: errorSpan() };
+  let el;
+  switch (field.type) {
+    case "bool": {
+      el = document.createElement("input");
+      el.type = "checkbox";
+      el.checked = field.value === "true";
+      rec.read = () => (el.checked ? "true" : "false");
+      break;
+    }
+    case "enum": {
+      el = document.createElement("select");
+      for (const opt of field.options || []) {
+        const o = document.createElement("option");
+        o.value = opt;
+        o.textContent = opt;
+        el.append(o);
+      }
+      if (!(field.options || []).includes(field.value)) {
+        const o = document.createElement("option");
+        o.value = field.value;
+        o.textContent = field.value;
+        el.append(o);
+      }
+      el.value = field.value;
+      rec.read = () => el.value;
+      break;
+    }
+    case "int": {
+      el = document.createElement("input");
+      el.type = "number";
+      el.value = field.value;
+      rec.read = () => el.value;
+      break;
+    }
+    default: { // string / duration / string-list
+      el = document.createElement("input");
+      el.type = "text";
+      el.value = field.value;
+      rec.read = () => el.value.trim();
+      break;
+    }
+  }
+  el.title = field.hint || "";
+  if (field.secret) {
+    const status = secretStatusText(secrets, field.key);
+    el.title = (field.hint ? field.hint + "；" : "") + "口令值只读（" + status + "），此处改的是环境变量名";
+  }
+  el.addEventListener("input", onConfigInput);
+  el.addEventListener("change", onConfigInput);
+  rec.element = el;
+  return rec;
+}
+
+// isDuration mirrors the Go duration grammar closely enough for an immediate
+// hint; the server re-parses it authoritatively.
+function isDuration(v) {
+  if (v === "0") return true;
+  return /^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+$/.test(v);
+}
+
+// localError is the immediate, syntax-only check (type / enum). Required and
+// range rules depend on other fields, so the server enforces them, but a value
+// that cannot even be represented is caught here before a round trip.
+function localError(rec) {
+  const v = rec.read();
+  switch (rec.field.type) {
+    case "int":
+      return /^[+-]?\d+$/.test(v) ? "" : "必须是整数";
+    case "duration":
+      return isDuration(v) ? "" : "必须是时长，如 5m / 30s / 1h";
+    case "enum":
+      return (rec.field.options || []).includes(v) ? "" : "必须是：" + (rec.field.options || []).join(" / ");
+    default:
+      return "";
+  }
+}
+
+// refresh recomputes inline errors and whether the save button may be pressed.
+// Hard errors block the save; soft warnings never reach this path.
+function refresh() {
+  let dirty = false;
+  let hard = false;
+  for (const [key, rec] of configState.inputs) {
+    const err = localError(rec) || configState.serverErrors.get(key) || "";
+    rec.errorEl.textContent = err;
+    rec.element.classList.toggle("invalid", !!err);
+    if (err) hard = true;
+    if (rec.read() !== rec.field.value) dirty = true;
+  }
+  configState.dirty = dirty;
+  setSaveEnabled(dirty && !hard);
+}
+
+function onConfigInput() {
+  refresh();
+  scheduleValidate();
+}
+
+// collectEdits returns only the fields whose value differs from the last read.
+function collectEdits() {
+  const edits = {};
+  for (const [key, rec] of configState.inputs) {
+    const v = rec.read();
+    if (v !== rec.field.value) edits[key] = v;
+  }
+  return edits;
+}
+
+// scheduleValidate debounces the validate-only round trip so the operator gets
+// the server's full rule set (required / range / cross-field) while typing
+// without a request per keystroke.
+function scheduleValidate() {
+  if (configState.timer) clearTimeout(configState.timer);
+  configState.timer = setTimeout(runValidate, 250);
+}
+
+async function runValidate() {
+  configState.timer = null;
+  const edits = collectEdits();
+  if (Object.keys(edits).length === 0) {
+    configState.serverErrors.clear();
+    renderWarnings([]);
+    refresh();
+    return;
+  }
+  try {
+    const res = await fetch("/api/config", {
+      method: "POST",
+      headers: { "X-FTPUP-Token": TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ validate_only: true, edits }),
+    });
+    applyValidation(await res.json().catch(() => ({})));
+  } catch (err) {
+    // Validation feedback is advisory; a failure here never touches uploads.
+    console.warn("配置校验:", err);
+  }
+}
+
+// applyValidation maps the server's single reason back to the field it names,
+// when it names one, and refreshes the warnings the edit would produce.
+function applyValidation(data) {
+  configState.serverErrors.clear();
+  renderWarnings(data.warnings || []);
+  if (data.ok === false && data.message) {
+    const key = matchFieldKey(data.message);
+    if (key) {
+      configState.serverErrors.set(key, data.message);
+    } else {
+      setConfigResult("校验未通过：" + data.message, "error");
+    }
+  }
+  refresh();
+}
+
+function matchFieldKey(message) {
+  for (const key of configState.inputs.keys()) {
+    if (message.startsWith(key)) return key;
+  }
+  return "";
+}
+
+function renderWarnings(warnings) {
+  const root = document.getElementById("config-warnings");
+  root.replaceChildren();
+  for (const w of warnings) {
+    const p = document.createElement("p");
+    p.className = "config-warning";
+    p.textContent = "⚠ " + (w.key ? w.key + "：" : "") + w.message;
+    root.append(p);
+  }
+}
+
+function setSaveEnabled(enabled) {
+  document.getElementById("config-save").disabled = !enabled;
+}
+
+function setConfigResult(message, kind) {
+  const el = document.getElementById("config-result");
+  el.textContent = message;
+  el.className = "control-result" + (kind ? " " + kind : "");
+}
+
+// renderConfig draws the editable 「配置」page from the API payload: an input
+// per field, its default, its effective-tier badge and hint, plus the soft
+// warnings. The page never contains a plaintext secret.
 function renderConfig(data) {
   const secrets = data.secrets || {};
   document.getElementById("config-note").textContent =
     secrets.available ? "" : ("口令状态：" + (secrets.reason || "未知"));
+
+  configState.fingerprint = data.fingerprint || "";
+  configState.inputs = new Map();
+  configState.serverErrors = new Map();
+  if (configState.timer) {
+    clearTimeout(configState.timer);
+    configState.timer = null;
+  }
+  renderWarnings(data.warnings || []);
 
   const root = document.getElementById("config-sections");
   root.replaceChildren();
@@ -176,7 +385,7 @@ function renderConfig(data) {
     const table = document.createElement("table");
     const head = document.createElement("thead");
     const headRow = document.createElement("tr");
-    for (const label of ["字段", "当前值", "默认值", "分级"]) {
+    for (const label of ["字段", "值", "默认值", "分级"]) {
       const th = document.createElement("th");
       th.textContent = label;
       headRow.append(th);
@@ -186,8 +395,13 @@ function renderConfig(data) {
 
     const tbody = document.createElement("tbody");
     for (const field of section.fields) {
+      const rec = buildControl(field, secrets);
       const tr = document.createElement("tr");
-      tr.append(text(field.key), text(field.value), text(field.default));
+      tr.append(text(field.key));
+
+      const valueCell = document.createElement("td");
+      valueCell.append(rec.element, rec.errorEl);
+      tr.append(valueCell, text(field.default));
 
       const tier = document.createElement("td");
       tier.append(badge(TIER_LABELS[field.tier] || field.tier, "tier-" + field.tier));
@@ -197,16 +411,60 @@ function renderConfig(data) {
         tier.append(document.createTextNode(" " + secretStatusText(secrets, field.key)));
       }
       tr.append(tier);
-      if (field.hint) tr.title = field.hint;
       tbody.append(tr);
+      configState.inputs.set(field.key, rec);
     }
     table.append(tbody);
     root.append(table);
   }
+  refresh();
+  setConfigResult(configState.dirty ? "改动未保存" : "尚无改动");
 }
 
 async function loadConfig() {
   renderConfig(await api("/api/config"));
+}
+
+// saveConfig POSTs the changed fields with the fingerprint the page last read.
+// A 409 means the file changed under us: the operator must confirm, and only
+// then is force set — the panel never silently overwrites.
+async function saveConfig() {
+  const edits = collectEdits();
+  if (Object.keys(edits).length === 0) {
+    setConfigResult("没有改动");
+    return;
+  }
+  let force = false;
+  for (;;) {
+    let res;
+    try {
+      res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "X-FTPUP-Token": TOKEN, "Content-Type": "application/json" },
+        body: JSON.stringify({ edits, fingerprint: configState.fingerprint, force }),
+      });
+    } catch (err) {
+      setConfigResult("保存错误：" + err.message, "error");
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && !force) {
+      if (!confirm((data.error || "配置文件已被外部修改") + "。确认覆盖？")) {
+        setConfigResult("已取消保存：" + (data.error || "配置已被外部修改"));
+        return;
+      }
+      force = true;
+      continue;
+    }
+    if (!res.ok || data.ok === false) {
+      setConfigResult("保存失败：" + (data.error || data.message || ("HTTP " + res.status)), "error");
+      return;
+    }
+    const extra = data.warnings && data.warnings.length ? "（" + data.warnings.length + " 条警告）" : "";
+    setConfigResult("保存成功" + extra, "ok");
+    await loadConfig();
+    return;
+  }
 }
 
 // renderControl greys the functional-control buttons out when the daemon's
@@ -323,6 +581,11 @@ async function runService(action, label) {
 
 document.getElementById("service-start").addEventListener("click", () => runService("start", "启动服务"));
 document.getElementById("service-stop").addEventListener("click", () => runService("stop", "停止服务"));
+
+// The config save/revert buttons live outside the fetch helpers above so a
+// failure anywhere here can only log; it never touches uploads or batches.
+document.getElementById("config-save").addEventListener("click", () => saveConfig());
+document.getElementById("config-reload").addEventListener("click", () => loadConfig().catch(showError));
 
 function activate(tab) {
   for (const section of document.querySelectorAll(".tab")) {

@@ -26,7 +26,7 @@ type Options struct {
 	Token       string
 	Version     string
 	Location    *time.Location
-	// ConfigPath is the ftpup.toml the panel's 「配置」page reads.
+	// ConfigPath is the ftpup.toml the panel's 「配置」page reads and edits.
 	ConfigPath string
 
 	// NotificationsOnly turns the panel and tray off ([ui].enabled = false), so

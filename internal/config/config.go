@@ -346,28 +346,48 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("resolve config path: %w", err)
 	}
 	cfg := Defaults()
-	cfg.Dir = filepath.Dir(abs)
-
 	md, err := toml.DecodeFile(abs, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", abs, err)
 	}
+	cfg.Dir = filepath.Dir(abs)
+	if err := finishConfig(cfg, md); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// parseConfig validates and normalizes TOML bytes as if they lived in dir. It
+// shares every decode-side check with Load, so the panel can validate edits in
+// memory without touching disk.
+func parseConfig(data []byte, dir string) (*Config, error) {
+	cfg := Defaults()
+	md, err := toml.Decode(string(data), cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Dir = dir
+	if err := finishConfig(cfg, md); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// finishConfig runs the post-decode checks shared by Load and parseConfig:
+// reject unknown fields, then normalize and validate.
+func finishConfig(cfg *Config, md toml.MetaData) error {
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		keys := make([]string, 0, len(undecoded))
 		for _, k := range undecoded {
 			keys = append(keys, k.String())
 		}
 		sort.Strings(keys)
-		return nil, fmt.Errorf("unknown config field(s): %s", strings.Join(keys, ", "))
+		return fmt.Errorf("unknown config field(s): %s", strings.Join(keys, ", "))
 	}
-
 	if err := cfg.normalize(); err != nil {
-		return nil, err
+		return err
 	}
-	if err := cfg.validate(); err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	return cfg.validate()
 }
 
 func (c *Config) normalize() error {

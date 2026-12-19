@@ -42,8 +42,10 @@ func panelWithConfig(t *testing.T, cfgPath string, apply func(*Options)) *Server
 }
 
 type configBody struct {
-	Sections []config.Section `json:"sections"`
-	Secrets  struct {
+	Sections    []config.Section `json:"sections"`
+	Fingerprint string           `json:"fingerprint"`
+	Warnings    []config.Warning `json:"warnings"`
+	Secrets     struct {
 		Available bool              `json:"available"`
 		Reason    string            `json:"reason"`
 		Fields    map[string]string `json:"fields"`

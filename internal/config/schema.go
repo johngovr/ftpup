@@ -289,6 +289,27 @@ func (c *Config) SecretVariables() []SecretVar {
 	return out
 }
 
+// lookupField returns the static schema entry for a dotted config key, so the
+// panel's write path can format a value by its declared type without a second
+// field table.
+func lookupField(key string) (fieldSchema, bool) {
+	section, name, ok := strings.Cut(key, ".")
+	if !ok {
+		return fieldSchema{}, false
+	}
+	for _, sec := range schemaSections {
+		if sec.name != section {
+			continue
+		}
+		for _, fs := range sec.fields {
+			if fs.name == name {
+				return fs, true
+			}
+		}
+	}
+	return fieldSchema{}, false
+}
+
 // formatFieldValue resolves a dotted config key (e.g. "remote.host") to the
 // field's value and formats it for display. An unknown key yields "".
 func formatFieldValue(cfg *Config, key string) string {

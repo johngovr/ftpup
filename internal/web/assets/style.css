@@ -153,3 +153,16 @@ h2 { font-size: 0.95rem; color: var(--muted); margin: 1.25rem 0 0.6rem; }
 .badge.badge-secret { color: var(--accent); border-color: var(--accent); }
 
 #config-note { color: var(--muted); min-height: 1.2em; margin: 0 0 0.5rem; }
+
+#config-sections input[type="text"],
+#config-sections input[type="number"],
+#config-sections select { min-width: 12rem; }
+
+.field-error { color: #cf222e; font-size: 0.8em; margin-left: 0.4rem; }
+input.invalid, select.invalid { border-color: #cf222e; }
+
+#config-warnings { margin: 0 0 0.5rem; }
+.config-warning { color: #9a6700; margin: 0.2rem 0; }
+
+#config-result.ok { border-color: #1a7f37; color: #1a7f37; }
+#config-result.error { border-color: #cf222e; color: #cf222e; }
