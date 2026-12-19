@@ -165,6 +165,7 @@ func cmdRun(args []string) int {
 		mail = mailer.NewLogMailer(log)
 	}
 	a := app.New(cfg, store, uploader.NewFactory(cfg.Remote, secrets, log), mail, log)
+	a.SetConfigPath(cfgPath)
 	err = service.Run(service.Name, func(ctx context.Context) error {
 		if !cfg.Control.Enabled {
 			return a.Run(ctx)

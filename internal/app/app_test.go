@@ -412,7 +412,7 @@ func TestRecoverClearsStalePendingDeletesWhenDisabled(t *testing.T) {
 	}
 
 	cfg.Delete.Enabled = false
-	a.cfg = cfg
+	a.cfg.Store(cfg)
 	a.recover()
 	deletes, err := store.PendingDeletes()
 	if err != nil {

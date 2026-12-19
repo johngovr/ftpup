@@ -41,13 +41,19 @@ const (
 	// variable it names is set in the daemon's environment. It carries no
 	// secret value, only presence.
 	Secrets Command = "secrets"
+	// Reload asks the daemon to reread its config file, validate it and replace
+	// the in-memory config without rebuilding the objects snapshotted at
+	// construction (scanner, connection factory, logger, mailer, control
+	// server). It reports which changes took effect immediately and which need
+	// a daemon restart.
+	Reload Command = "reload"
 )
 
 // ParseCommand maps a wire string to a Command. The boolean is false for a
 // verb the daemon does not know.
 func ParseCommand(s string) (Command, bool) {
 	switch c := Command(s); c {
-	case Pause, Resume, RetryNow, FlushNow, Status, Secrets:
+	case Pause, Resume, RetryNow, FlushNow, Status, Secrets, Reload:
 		return c, true
 	default:
 		return "", false
@@ -99,6 +105,23 @@ type Backend interface {
 	// SecretStatus reports which secret-bearing environment variables the daemon
 	// reads are set. It never reveals a secret value.
 	SecretStatus() SecretStatus
+	// Reload rereads the daemon's config file, validates it and replaces the
+	// in-memory config, without rebuilding the objects snapshotted at
+	// construction. It reports which fields applied immediately and which need
+	// a daemon restart. A read or validation failure returns an error and
+	// leaves the running config untouched.
+	Reload() (ReloadResult, error)
+}
+
+// ReloadResult reports the outcome of a config reload: the fields whose changes
+// took effect immediately and those that require a daemon restart. Keys are
+// dotted config keys, e.g. "remote.base_path".
+type ReloadResult struct {
+	// Applied lists the fields a running daemon picked up right away (tier hot).
+	Applied []string `json:"applied"`
+	// RestartRequired lists the fields that only take effect after the daemon
+	// restarts (tier daemon-restart).
+	RestartRequired []string `json:"restart_required"`
 }
 
 // SecretStatus reports whether the environment variable each secret-bearing
@@ -140,6 +163,12 @@ func handle(b Backend, req Request) Response {
 		return success("status", b.Snapshot())
 	case Secrets:
 		return success("secrets", b.SecretStatus())
+	case Reload:
+		res, err := b.Reload()
+		if err != nil {
+			return failure(req.Cmd, err)
+		}
+		return success("config reloaded", res)
 	default:
 		return Response{
 			OK:      false,

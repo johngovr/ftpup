@@ -21,6 +21,8 @@ type fakeBackend struct {
 	snap *Snapshot
 	// secrets is returned verbatim from SecretStatus.
 	secrets SecretStatus
+	// reload is returned verbatim from Reload.
+	reload ReloadResult
 }
 
 func (b *fakeBackend) record(cmd Command) error {
@@ -56,10 +58,17 @@ func (b *fakeBackend) Snapshot() Snapshot {
 
 func (b *fakeBackend) SecretStatus() SecretStatus { return b.secrets }
 
+func (b *fakeBackend) Reload() (ReloadResult, error) {
+	if err := b.record(Reload); err != nil {
+		return ReloadResult{}, err
+	}
+	return b.reload, nil
+}
+
 func TestHandleDispatcher(t *testing.T) {
 	b := &fakeBackend{}
 
-	for _, cmd := range []Command{Pause, Resume, RetryNow, FlushNow} {
+	for _, cmd := range []Command{Pause, Resume, RetryNow, FlushNow, Reload} {
 		resp := handle(b, Request{Cmd: cmd})
 		if !resp.OK {
 			t.Fatalf("%s: ok=false message=%q", cmd, resp.Message)
@@ -71,7 +80,7 @@ func TestHandleDispatcher(t *testing.T) {
 			t.Fatalf("%s: data must be an object, got nil", cmd)
 		}
 	}
-	if want := []Command{Pause, Resume, RetryNow, FlushNow}; !reflect.DeepEqual(b.calls, want) {
+	if want := []Command{Pause, Resume, RetryNow, FlushNow, Reload}; !reflect.DeepEqual(b.calls, want) {
 		t.Fatalf("dispatched = %v, want %v", b.calls, want)
 	}
 }
@@ -252,7 +261,7 @@ func TestClientReportsUnavailableChannel(t *testing.T) {
 }
 
 func TestParseCommand(t *testing.T) {
-	for _, s := range []string{"pause", "resume", "retry-now", "flush-now", "status", "secrets"} {
+	for _, s := range []string{"pause", "resume", "retry-now", "flush-now", "status", "secrets", "reload"} {
 		if _, ok := ParseCommand(s); !ok {
 			t.Errorf("ParseCommand(%q) not recognized", s)
 		}
@@ -293,5 +302,64 @@ func TestSecretsReportsEnvironmentPresence(t *testing.T) {
 	}
 	if got.Fields["remote.key_passphrase_env"] {
 		t.Fatalf("secrets fields = %+v, want remote.key_passphrase_env unset", got.Fields)
+	}
+}
+
+// TestReloadRoundTrip locks the reload wire shape end to end: the daemon reports
+// which fields applied immediately and which need a restart, by dotted config
+// key, over the newline-delimited JSON protocol.
+func TestReloadRoundTrip(t *testing.T) {
+	b := &fakeBackend{reload: ReloadResult{
+		Applied:         []string{"remote.base_path", "delete.enabled"},
+		RestartRequired: []string{"remote.concurrency"},
+	}}
+	_, addr := startServer(t, b)
+	c := testClient(addr)
+
+	resp, err := c.Do(context.Background(), Reload)
+	if err != nil {
+		t.Fatalf("Do(reload): %v", err)
+	}
+	if !resp.OK {
+		t.Fatalf("reload ok=false message=%q", resp.Message)
+	}
+	raw, err := json.Marshal(resp.Data)
+	if err != nil {
+		t.Fatalf("marshal reload data: %v", err)
+	}
+	var got ReloadResult
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal reload data: %v", err)
+	}
+	if !reflect.DeepEqual(got.Applied, []string{"remote.base_path", "delete.enabled"}) {
+		t.Fatalf("applied = %v", got.Applied)
+	}
+	if !reflect.DeepEqual(got.RestartRequired, []string{"remote.concurrency"}) {
+		t.Fatalf("restart_required = %v", got.RestartRequired)
+	}
+	if len(b.calls) != 1 || b.calls[0] != Reload {
+		t.Fatalf("daemon received = %v, want [reload]", b.calls)
+	}
+}
+
+// TestReloadReportsFailure keeps a failed reload from pretending to succeed: a
+// backend error becomes ok=false with a message and an empty data object.
+func TestReloadReportsFailure(t *testing.T) {
+	b := &fakeBackend{err: errors.New("config invalid")}
+	_, addr := startServer(t, b)
+	c := testClient(addr)
+
+	resp, err := c.Do(context.Background(), Reload)
+	if err != nil {
+		t.Fatalf("Do(reload): %v", err)
+	}
+	if resp.OK {
+		t.Fatal("failed reload reported ok=true")
+	}
+	if resp.Message == "" {
+		t.Fatal("failed reload has an empty message")
+	}
+	if resp.Data == nil {
+		t.Fatal("failed reload must still carry a data object")
 	}
 }

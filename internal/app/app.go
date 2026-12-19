@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/johngovr/ftpup/internal/config"
@@ -66,7 +67,16 @@ var mailBackoff = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute
 
 // App wires the scanner, upload workers, delayed deletion and batch e-mail.
 type App struct {
-	cfg     *config.Config
+	// cfg is the running configuration. It is swapped atomically by Reload, so
+	// worker goroutines (and the control channel's SecretStatus) can read it
+	// concurrently without a data race; a Config is never mutated after it is
+	// published. Always read it via config().
+	cfg atomic.Pointer[config.Config]
+	// configPath is the file the daemon started with, set once before Run via
+	// SetConfigPath. Reload rereads exactly this file so the relative-path
+	// semantics Load derives from the file's directory are preserved.
+	configPath string
+
 	store   *state.Store
 	factory uploader.Factory
 	mail    Mailer
@@ -118,7 +128,6 @@ const (
 
 func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail Mailer, log Logger) *App {
 	a := &App{
-		cfg:           cfg,
 		store:         store,
 		factory:       factory,
 		mail:          mail,
@@ -128,6 +137,7 @@ func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail 
 		control:       make(chan command, 8),
 		active:        make(map[string]bool),
 	}
+	a.cfg.Store(cfg)
 	a.scan = scanner.New(scanner.Config{
 		Dirs:              cfg.Watch.Roots(),
 		Recursive:         cfg.Watch.Recursive,
@@ -152,6 +162,84 @@ func New(cfg *config.Config, store *state.Store, factory uploader.Factory, mail 
 
 // SetClock replaces the clock (tests only).
 func (a *App) SetClock(c Clock) { a.clock = c }
+
+// config returns the current in-memory configuration. Reload swaps it
+// atomically, so a reader always observes a whole, validated Config.
+func (a *App) config() *config.Config { return a.cfg.Load() }
+
+// SetConfigPath records the config file the daemon started with so Reload can
+// reread exactly that file. It is called once, before Run, by the run command.
+func (a *App) SetConfigPath(path string) { a.configPath = path }
+
+// Reload rereads the config file the daemon started with, validates it and
+// replaces the in-memory configuration. It deliberately does not rebuild the
+// objects snapshotted at construction — scanner, connection factory, logger,
+// mailer and control server — so fields those objects baked in (watch.*, remote
+// connection settings, remote.concurrency, report.delivery, smtp.*, general.*,
+// control.enabled) are reported as needing a restart instead of being applied.
+//
+// A read or validation failure returns an error and leaves the running config
+// untouched. The result lists, by dotted config key, the fields that applied
+// immediately (hot) and those that need a daemon restart (daemon-restart); agent
+// and no-op fields are neither, since the daemon does not drive them.
+func (a *App) Reload() (control.ReloadResult, error) {
+	if a.configPath == "" {
+		return control.ReloadResult{}, errors.New("config path is not set; cannot reload")
+	}
+	newCfg, err := config.Load(a.configPath)
+	if err != nil {
+		return control.ReloadResult{}, fmt.Errorf("reload %s: %w", a.configPath, err)
+	}
+
+	// watch.* is a daemon-restart field and the scanner is not rebuilt, so a
+	// missing watch root is a soft warning here, matching the config module's
+	// "warn, don't fail" stance for filesystem facts. Resolved roots are still
+	// applied so hot fields that derive a remote path keep the startup layout.
+	roots, ignored, rerr := newCfg.ResolveWatchRoots()
+	for _, it := range ignored {
+		a.log.Warnf("reload: ignoring watch root %q: %s", it.Value, it.Reason)
+	}
+	if rerr != nil {
+		a.log.Warnf("reload: %v; keeping configured watch roots", rerr)
+	} else {
+		newCfg.ApplyWatchRoots(roots)
+	}
+
+	old := a.config()
+	res := reloadDiff(old, newCfg)
+	a.cfg.Store(newCfg)
+	a.log.Infof("config reloaded from %s: applied=%v restart_required=%v",
+		a.configPath, res.Applied, res.RestartRequired)
+	return res, nil
+}
+
+// reloadDiff classifies the fields whose displayed value changed between two
+// configurations by their schema tier. It walks config.Describe, the schema's
+// single source of truth, instead of a hand-written field list, so the result
+// cannot drift from the tiers the panel shows.
+func reloadDiff(old, new *config.Config) control.ReloadResult {
+	oldValues := make(map[string]string)
+	for _, sec := range config.Describe(old) {
+		for _, f := range sec.Fields {
+			oldValues[f.Key] = f.Value
+		}
+	}
+	res := control.ReloadResult{Applied: []string{}, RestartRequired: []string{}}
+	for _, sec := range config.Describe(new) {
+		for _, f := range sec.Fields {
+			if f.Value == oldValues[f.Key] {
+				continue
+			}
+			switch f.Tier {
+			case config.TierHot:
+				res.Applied = append(res.Applied, f.Key)
+			case config.TierDaemonRestart:
+				res.RestartRequired = append(res.RestartRequired, f.Key)
+			}
+		}
+	}
+	return res
+}
 
 // Scanner exposes the scanner for tests and rearming.
 func (a *App) Scanner() *scanner.Scanner { return a.scan }
@@ -217,7 +305,7 @@ func (a *App) Snapshot() control.Snapshot {
 // never reveals a secret value.
 func (a *App) SecretStatus() control.SecretStatus {
 	fields := make(map[string]bool)
-	for _, v := range a.cfg.SecretVariables() {
+	for _, v := range a.config().SecretVariables() {
 		fields[v.Field] = os.Getenv(v.Name) != ""
 	}
 	return control.SecretStatus{Fields: fields}
@@ -335,7 +423,7 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 
 	var workerWG sync.WaitGroup
-	for i := 0; i < a.cfg.Remote.Concurrency; i++ {
+	for i := 0; i < a.config().Remote.Concurrency; i++ {
 		workerWG.Add(1)
 		go a.worker(hardCtx, jobs, results, &workerWG)
 	}
@@ -397,8 +485,8 @@ func (a *App) Run(ctx context.Context) error {
 			Items:         items,
 			Warnings:      a.warningSnapshot(),
 			PendingDelete: len(deletes),
-			RemoteURL:     a.cfg.RemoteURL(),
-			CSV:           a.cfg.Report.CSVAttachment,
+			RemoteURL:     a.config().RemoteURL(),
+			CSV:           a.config().Report.CSVAttachment,
 		}
 		a.log.Debugf("report build batch seq=%d items=%d deletes=%d warnings=%d", batch.Seq, len(items), len(deletes), len(batch.Warnings))
 		select {
@@ -416,9 +504,9 @@ func (a *App) Run(ctx context.Context) error {
 	a.processDeletes(a.clock.Now())
 	a.pruneHistory()
 	pendingAtStart := a.pendingReportLen()
-	a.log.Debugf("report pending at startup count=%d batch_size=%d", pendingAtStart, a.cfg.Report.BatchSize)
-	if pendingAtStart >= a.cfg.Report.BatchSize {
-		a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", pendingAtStart, a.cfg.Report.BatchSize)
+	a.log.Debugf("report pending at startup count=%d batch_size=%d", pendingAtStart, a.config().Report.BatchSize)
+	if pendingAtStart >= a.config().Report.BatchSize {
+		a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", pendingAtStart, a.config().Report.BatchSize)
 		triggerMail()
 	}
 
@@ -449,8 +537,8 @@ func (a *App) Run(ctx context.Context) error {
 			delete(inflight, r.path)
 			a.handleResult(r)
 			lastActivity = a.clock.Now()
-			if n := a.pendingReportLen(); n >= a.cfg.Report.BatchSize {
-				a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", n, a.cfg.Report.BatchSize)
+			if n := a.pendingReportLen(); n >= a.config().Report.BatchSize {
+				a.log.Debugf("report batch threshold reached pending=%d batch_size=%d", n, a.config().Report.BatchSize)
 				triggerMail()
 			}
 		case <-deleteTicker.C:
@@ -458,7 +546,7 @@ func (a *App) Run(ctx context.Context) error {
 		case <-idleTicker.C:
 			if n := a.pendingReportLen(); n > 0 {
 				idle := a.clock.Now().Sub(lastActivity)
-				threshold := a.cfg.Report.IdleFlush.D()
+				threshold := a.config().Report.IdleFlush.D()
 				if idle >= threshold {
 					a.log.Debugf("report idle flush triggered after=%s threshold=%s pending=%d", idle.Round(time.Second), threshold, n)
 					triggerMail()
@@ -551,7 +639,7 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 	scanWG.Wait()
 	a.log.Debugf("shutdown: workers drained")
 
-	if a.cfg.Report.FlushOnShutdown {
+	if a.config().Report.FlushOnShutdown {
 		if *pendingMail {
 			a.log.Debugf("shutdown flush: waiting for in-flight batch")
 			select {
@@ -588,8 +676,8 @@ func (a *App) shutdown(ctx context.Context, hardCancel context.CancelFunc, jobs 
 					Items:         items,
 					Warnings:      a.warningSnapshot(),
 					PendingDelete: len(deletes),
-					RemoteURL:     a.cfg.RemoteURL(),
-					CSV:           a.cfg.Report.CSVAttachment,
+					RemoteURL:     a.config().RemoteURL(),
+					CSV:           a.config().Report.CSVAttachment,
 				}
 				if err := a.mail.Send(batch); err != nil {
 					a.log.Errorf("final batch mail failed: %v", err)
@@ -682,21 +770,21 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 	var lastErr error
 	attempts := 0
 
-	for attempts <= a.cfg.Remote.Retries {
+	for attempts <= a.config().Remote.Retries {
 		if attempts > 0 {
 			idx := attempts - 1
-			if idx >= len(a.cfg.Remote.RetryBackoffDurations) {
-				idx = len(a.cfg.Remote.RetryBackoffDurations) - 1
+			if idx >= len(a.config().Remote.RetryBackoffDurations) {
+				idx = len(a.config().Remote.RetryBackoffDurations) - 1
 			}
-			delay := a.cfg.Remote.RetryBackoffDurations[idx]
-			a.log.Debugf("retry %s in %s (attempt %d/%d)", local, delay, attempts+1, a.cfg.Remote.Retries+1)
+			delay := a.config().Remote.RetryBackoffDurations[idx]
+			a.log.Debugf("retry %s in %s (attempt %d/%d)", local, delay, attempts+1, a.config().Remote.Retries+1)
 			if !sleepCtx(ctx, delay) {
 				a.log.Debugf("retry backoff interrupted local=%s; abandon", local)
 				return result{path: local, aborted: true}
 			}
 		}
 		attempts++
-		a.log.Debugf("upload attempt begin local=%s remote=%s attempt=%d/%d", local, remote, attempts, a.cfg.Remote.Retries+1)
+		a.log.Debugf("upload attempt begin local=%s remote=%s attempt=%d/%d", local, remote, attempts, a.config().Remote.Retries+1)
 		status, lastErr = a.attempt(ctx, t, local, remote, info)
 		if lastErr == nil {
 			break
@@ -705,7 +793,7 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 			a.log.Debugf("upload interrupted local=%s attempt=%d reason=%v", local, attempts, ctx.Err())
 			return result{path: local, aborted: true}
 		}
-		a.log.Warnf("upload %s attempt %d/%d failed: %v", local, attempts, a.cfg.Remote.Retries+1, lastErr)
+		a.log.Warnf("upload %s attempt %d/%d failed: %v", local, attempts, a.config().Remote.Retries+1, lastErr)
 	}
 
 	if lastErr == nil {
@@ -720,7 +808,7 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 				ModTime:    info.ModTime(),
 				Status:     status,
 				RemotePath: remote,
-				Target:     a.cfg.RemoteURL(),
+				Target:     a.config().RemoteURL(),
 				StartedAt:  start,
 				FinishedAt: a.clock.Now(),
 				Attempts:   attempts,
@@ -745,7 +833,7 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 			ModTime:    info.ModTime(),
 			Status:     state.StatusFailed,
 			RemotePath: remote,
-			Target:     a.cfg.RemoteURL(),
+			Target:     a.config().RemoteURL(),
 			StartedAt:  start,
 			FinishedAt: a.clock.Now(),
 			Attempts:   attempts,
@@ -760,7 +848,7 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 	if err == nil {
 		sameSize := rf.Size == info.Size()
 		sameTime := !rf.ModTime.IsZero() &&
-			absDuration(rf.ModTime.Sub(info.ModTime())) <= a.cfg.Remote.MTIMETolerance()
+			absDuration(rf.ModTime.Sub(info.ModTime())) <= a.config().Remote.MTIMETolerance()
 		a.log.Debugf("remote stat %s: size=%d mtime=%s (local size=%d mtime=%s dt=%s)",
 			remote, rf.Size, rf.ModTime.Format(time.RFC3339), info.Size(), info.ModTime().Format(time.RFC3339),
 			rf.ModTime.Sub(info.ModTime()).Round(time.Millisecond))
@@ -768,7 +856,7 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 			a.log.Debugf("remote %s: same size/mtime; skipped_same", remote)
 			return state.StatusSkippedSame, nil
 		}
-		if a.cfg.Remote.ExistPolicy == "skip" {
+		if a.config().Remote.ExistPolicy == "skip" {
 			a.log.Debugf("remote %s: exists; skipped_exists", remote)
 			return state.StatusSkippedExists, nil
 		}
@@ -791,11 +879,11 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 
 func (a *App) upload(ctx context.Context, t uploader.Target, local, remote string, size int64) error {
 	a.log.Debugf("upload begin local=%s remote=%s size=%d atomic=%t stall=%s",
-		local, remote, size, a.cfg.Remote.AtomicUpload, a.cfg.Remote.StallTimeout())
+		local, remote, size, a.config().Remote.AtomicUpload, a.config().Remote.StallTimeout())
 	return t.Upload(ctx, local, remote, uploader.UploadOptions{
 		Size:         size,
-		Atomic:       a.cfg.Remote.AtomicUpload,
-		StallTimeout: a.cfg.Remote.StallTimeout(),
+		Atomic:       a.config().Remote.AtomicUpload,
+		StallTimeout: a.config().Remote.StallTimeout(),
 	})
 }
 
@@ -813,7 +901,7 @@ func (a *App) handleResult(r result) {
 		return
 	}
 	var deleteAt *time.Time
-	if a.cfg.Delete.Enabled {
+	if a.config().Delete.Enabled {
 		switch r.item.Status {
 		case state.StatusOK, state.StatusOverwritten, state.StatusSkippedSame:
 			// Only delete when the remote copy is known to be our content.
@@ -823,7 +911,7 @@ func (a *App) handleResult(r result) {
 	}
 	if deleteAt != nil {
 		a.log.Debugf("schedule delete local=%s delete_at=%s after=%s",
-			r.item.Path, deleteAt.Format(time.RFC3339), a.cfg.Delete.AfterUpload.D())
+			r.item.Path, deleteAt.Format(time.RFC3339), a.config().Delete.AfterUpload.D())
 	}
 	if err := a.store.RecordResult(r.item, deleteAt); err != nil {
 		a.log.Errorf("record result for %s: %v", r.item.Path, err)
@@ -839,10 +927,10 @@ func (a *App) handleResult(r result) {
 // emitFileNotification records a per-file notification event. Notifications are
 // a side channel: a failure here never affects the upload outcome.
 func (a *App) emitFileNotification(item state.ReportItem) {
-	if !a.cfg.Notify.WantsEvent(state.NotificationFile) {
+	if !a.config().Notify.WantsEvent(state.NotificationFile) {
 		return
 	}
-	if notify.IsSkipped(item.Status) && !a.cfg.Notify.IncludeSkipped {
+	if notify.IsSkipped(item.Status) && !a.config().Notify.IncludeSkipped {
 		return
 	}
 	n := notify.NewFileEvent(item, a.clock.Now())
@@ -853,7 +941,7 @@ func (a *App) emitFileNotification(item state.ReportItem) {
 
 // emitBatchNotification records the summary event for a sent batch.
 func (a *App) emitBatchNotification(seq int, items []state.ReportItem, pendingDelete int) {
-	if !a.cfg.Notify.WantsEvent(state.NotificationBatch) {
+	if !a.config().Notify.WantsEvent(state.NotificationBatch) {
 		return
 	}
 	n := notify.NewBatchEvent(seq, items, pendingDelete, a.clock.Now())
@@ -863,10 +951,10 @@ func (a *App) emitBatchNotification(seq int, items []state.ReportItem, pendingDe
 }
 
 func (a *App) remotePath(local string) string {
-	if !a.cfg.Remote.PreserveRelativePath {
-		return path.Join(a.cfg.Remote.BasePath, filepath.Base(local))
+	if !a.config().Remote.PreserveRelativePath {
+		return path.Join(a.config().Remote.BasePath, filepath.Base(local))
 	}
-	return path.Join(a.cfg.Remote.BasePath, filepath.ToSlash(a.relativeToRoot(local)))
+	return path.Join(a.config().Remote.BasePath, filepath.ToSlash(a.relativeToRoot(local)))
 }
 
 // archiveRelative returns the path a failed file keeps under failed_dir. It
@@ -874,7 +962,7 @@ func (a *App) remotePath(local string) string {
 // preserve_relative_path is on, otherwise the file is archived by name so the
 // archive matches where the upload would have landed.
 func (a *App) archiveRelative(local string) string {
-	if !a.cfg.Remote.PreserveRelativePath {
+	if !a.config().Remote.PreserveRelativePath {
 		return filepath.Base(local)
 	}
 	return a.relativeToRoot(local)
@@ -884,7 +972,7 @@ func (a *App) archiveRelative(local string) string {
 // it. When no root contains local, it falls back to the base name so callers
 // never produce escaping paths such as "../x".
 func (a *App) relativeToRoot(local string) string {
-	for _, root := range a.cfg.Watch.Roots() {
+	for _, root := range a.config().Watch.Roots() {
 		rel, err := filepath.Rel(root, local)
 		if err != nil {
 			continue
@@ -902,7 +990,7 @@ func (a *App) relativeToRoot(local string) string {
 
 func (a *App) moveToFailed(local string) (string, error) {
 	rel := a.archiveRelative(local)
-	dest := filepath.Join(a.cfg.Remote.FailedDir, rel)
+	dest := filepath.Join(a.config().Remote.FailedDir, rel)
 	a.log.Debugf("move to failed begin src=%s dest=%s", local, dest)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		a.log.Debugf("move to failed: mkdir %s failed: %v", filepath.Dir(dest), err)
@@ -959,7 +1047,7 @@ func copyFile(src, dst string) error {
 }
 
 func (a *App) processDeletes(now time.Time) {
-	if !a.cfg.Delete.Enabled {
+	if !a.config().Delete.Enabled {
 		return
 	}
 	pending, err := a.store.PendingDeletes()
@@ -968,11 +1056,11 @@ func (a *App) processDeletes(now time.Time) {
 		return
 	}
 	for _, pd := range pending {
-		if now.Sub(pd.UploadedAt) < a.cfg.Delete.AfterUpload.D() {
+		if now.Sub(pd.UploadedAt) < a.config().Delete.AfterUpload.D() {
 			continue
 		}
 		if last, ok := a.lastDeleteTry[pd.Path]; ok &&
-			now.Sub(last) < a.cfg.Delete.RetryInterval.D() {
+			now.Sub(last) < a.config().Delete.RetryInterval.D() {
 			continue
 		}
 		if _, err := os.Stat(pd.Path); err != nil {
@@ -995,7 +1083,7 @@ func (a *App) processDeletes(now time.Time) {
 			if ierr := a.store.IncrementDeleteAttempts(pd.Path); ierr != nil {
 				a.log.Errorf("increment delete attempts %s: %v", pd.Path, ierr)
 			}
-			a.log.Debugf("delete retry local=%s in=%s attempts=%d", pd.Path, a.cfg.Delete.RetryInterval.D(), pd.Attempts+1)
+			a.log.Debugf("delete retry local=%s in=%s attempts=%d", pd.Path, a.config().Delete.RetryInterval.D(), pd.Attempts+1)
 			a.addWarning(fmt.Sprintf("删除失败 %s: %v", pd.Path, err))
 			a.log.Warnf("delete %s failed: %v", pd.Path, err)
 			continue
@@ -1011,7 +1099,7 @@ func (a *App) processDeletes(now time.Time) {
 }
 
 func (a *App) recover() {
-	if !a.cfg.Delete.Enabled {
+	if !a.config().Delete.Enabled {
 		// Drop rows scheduled by an earlier run with deletion enabled so
 		// they cannot fire once the switch is turned back on.
 		if pending, err := a.store.PendingDeletes(); err != nil {
@@ -1069,7 +1157,7 @@ func (a *App) pendingReportLen() int {
 }
 
 func (a *App) pruneHistory() {
-	days := a.cfg.History.RetentionDays
+	days := a.config().History.RetentionDays
 	if days <= 0 {
 		return
 	}
