@@ -1,10 +1,10 @@
 # Spec: 面板配置编辑与配置级重载
 
-- 状态: ready-for-agent
+- 状态: implemented（M1–M4 全部交付于分支 ui；浏览器/真机手工冒烟待人工）
 - 日期: 2026-12-19
 - 关联: `.scratch/panel-config/material.md`（逐字段生效分类与 file:line 证据）、
   `docs/adr/0006-panel-config-editing.md`、`docs/adr/0005-desktop-panel-and-control-channel.md`
-- 分支: （待定）
+- 分支: ui
 
 ## Problem Statement
 

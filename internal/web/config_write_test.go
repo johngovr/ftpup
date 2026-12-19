@@ -179,6 +179,12 @@ func TestConfigSaveDetectsExternalChange(t *testing.T) {
 
 // TestConfigSavePermissionDenied proves a missing write privilege is an explicit
 // 403 with a readable message and never a silent failure or a corrupt file.
+//
+// It models the documented deployment risk from ADR-0006: `/etc/ftpup/ftpup.toml`
+// often belongs to the service account or root, so a desktop-user panel can read
+// the file but not create a sibling temp file to replace it. The operator must
+// see a fixed, readable reason — never the raw OS error or the file's path — and
+// the original file must stay byte-for-byte unchanged.
 func TestConfigSavePermissionDenied(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root bypasses directory permissions")
@@ -202,11 +208,17 @@ func TestConfigSavePermissionDenied(t *testing.T) {
 	if rec.Code != 403 {
 		t.Fatalf("status = %d, want 403 (body %s)", rec.Code, rec.Body.String())
 	}
-	if body := decode[errorBody](t, rec); body.Error == "" {
+	errBody := decode[errorBody](t, rec)
+	if errBody.Error == "" {
 		t.Fatal("403 must carry a readable reason")
 	}
-	if !strings.Contains(readPanelFile(t, path), before) {
-		t.Fatal("file changed despite the failed save")
+	for _, leak := range []string{dir, path, "permission denied", "operation not permitted"} {
+		if strings.Contains(errBody.Error, leak) {
+			t.Fatalf("403 message leaked %q: %s", leak, errBody.Error)
+		}
+	}
+	if after := readPanelFile(t, path); after != before {
+		t.Fatalf("file changed despite the failed save\n---before---\n%s\n---after---\n%s", before, after)
 	}
 }
 

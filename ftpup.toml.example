@@ -1,6 +1,12 @@
 # ftpup example configuration.
 # Copy to ftpup.toml and edit. Passwords never belong in this file; see
 # ftpup.env.example and the environment variable names below.
+#
+# The desktop panel's 「配置」page exposes every field below for viewing/editing
+# (schema-driven controls, immediate validation, comment-preserving atomic save);
+# password values stay read-only. Each field's effective tier (hot / needs daemon
+# restart / needs agent restart / no-op) governs when a change takes effect — see
+# README「配置」and docs/adr/0006-panel-config-editing.md.
 
 [general]
 timezone        = ""                  # empty = system local; e.g. "Asia/Shanghai"
@@ -32,9 +38,9 @@ auth                    = "password"     # password|key (sftp only)
 password_env            = "FTPUP_FTP_PASSWORD"
 key_path                = ""
 key_passphrase_env      = "FTPUP_SFTP_KEY_PASSPHRASE"
-host_key_check          = "skip"
+host_key_check          = "skip"         # 当前无运行时效果（未生效；sftp 固定跳过主机密钥校验）
 base_path               = "/upload/inbox"
-passive                 = true
+passive                 = true           # 当前无运行时效果（未生效；FTP 固定使用被动模式）
 tls                     = "explicit"     # explicit|implicit (ftps only); explicit-if-available (ftp only: use explicit TLS when the server supports it, else plaintext)
 insecure_skip_verify    = true
 exist_policy            = "skip"         # skip|overwrite
@@ -78,7 +84,7 @@ open_browser = true            # 启动代理时自动在默认浏览器打开�
 tray         = true            # 系统托盘图标；Windows 必交，Linux 无托盘宿主时自动降级
 
 [control]
-enabled = true                 # daemon 本地控制通道（pause/resume/retry-now/flush-now/status）；false = 面板控制按钮置灰
+enabled = true                 # daemon 本地控制通道（pause/resume/retry-now/flush-now/reload/status）；false = 面板控制按钮置灰
 
 # 仅 report.delivery = "email" 时需要；delivery = "log" 时可整段删除。
 [smtp]

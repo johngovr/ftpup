@@ -104,7 +104,7 @@ ftpup agent uninstall
 ```
 
 `agent` 是原 `notify` 子命令的更名（未发布，无兼容别名）：在通知轮询之上统一承载
-只读面板、系统托盘与控制客户端，一个进程即可。
+面板（含配置查看 / 编辑）、系统托盘与控制客户端，一个进程即可。
 
 Linux 上代理通过 `notify-send --app-name=ftpup` 调用 freedesktop 通知服务，横幅由
 GNOME 显示在顶部居中（位置由桌面环境决定，应用不可指定），并受系统“请勿打扰”与
@@ -126,15 +126,21 @@ Linux 服务同样没有会话总线，必须依赖桌面用户会话中的 `ftp
 
 ### 桌面面板
 
-`ui.enabled = true`（默认）时，`ftpup agent` 内嵌一个仅监听 `127.0.0.1` 的只读面板，
+`ui.enabled = true`（默认）时，`ftpup agent` 内嵌一个仅监听 `127.0.0.1` 的面板，
 用默认浏览器打开（代理启动时 `ui.open_browser` 自动打开，也可随时 `ftpup panel`）：
 
-- 只读展示上传历史、每日统计与最近通知；直接读 state database（`OpenReadOnly`），
+- 展示上传历史、每日统计与最近通知；直接读 state database（`OpenReadOnly`），
   daemon 与 schema 零改动。
+- 新增「配置」页：查看并**编辑全部配置项**（schema 驱动、按字段类型给合适控件、编辑时
+  即时校验），保存时以**保注释**方式**原子写**（临时文件 + rename）写回 `ftpup.toml`；
+  口令**值**只读，仅显示「已设置 / 未设置」，其事实由运行中的守护进程经控制通道回报。
+  详见「配置」与 `docs/adr/0006-panel-config-editing.md`。
 - 只读 JSON API（`GET`，携带 token）：`/api/history`（分页 / 按文件名、状态、天数过滤）、
   `/api/stats`（每日统计，口径与 `ftpup stats` 一致）、`/api/notifications`（最近通知）、
-  `/api/status`（面板信息与 daemon 在途状态）；控制端点 `POST /api/control`（功能级）与
-  `GET` / `POST /api/service`（进程级启停）。
+  `/api/status`（面板信息与 daemon 在途状态）、`/api/config`（当前值 + 字段 schema +
+  生效分级 + 口令状态 + 软警告 + 文件指纹）；写端点 `POST /api/config`（保存配置）与控制
+  端点 `POST /api/control`（功能级）与 `GET` / `POST /api/service`（进程级启停）——均沿用
+  随机 token 与同源（`Origin`）校验。
 - 安全：仅绑定回环地址（`ui.listen` 非回环直接报错退出码 2）；每次启动生成随机
   token，首开通过 URL 一次性携带，后续请求用 `X-FTPUP-Token` 头；校验 `Host` /
   `Origin`，防 DNS rebinding 与 CSRF。面板与 API 永不返回明文口令。
@@ -151,9 +157,11 @@ Linux 服务同样没有会话总线，必须依赖桌面用户会话中的 `ftp
 通道（Linux unix socket `$XDG_RUNTIME_DIR/ftpup-agent.sock`，权限 `0600`；Windows
 命名管道 `\\.\pipe\ftpup-control`，访问控制限定当前用户），协议为换行分隔 JSON。
 
-- **功能级控制**（`pause` / `resume` / `retry-now` / `flush-now` / `status`）：由面板
-  与托盘经通道发送给运行中的 daemon，**低权限**（同用户即可）。`pause` 只停止接收新
-  上传、放行在途任务（graceful），不产生半截上传或孤儿临时文件。
+- **功能级控制**（`pause` / `resume` / `retry-now` / `flush-now` / `reload` / `status`）：由
+  面板与托盘经通道发送给运行中的 daemon，**低权限**（同用户即可）。`pause` 只停止接收新
+  上传、放行在途任务（graceful），不产生半截上传或孤儿临时文件。`reload` 让 daemon 重读
+  配置文件、校验并**替换内存中的配置**，回报 `applied` / `restart_required`；保存与生效
+  解耦——面板先写盘再令 daemon 重载，daemon 未运行时提示「下次启动生效」，不回滚文件。
 - **进程级启停**（启动 / 停止服务）：面板经平台服务管理器执行（Windows SCM；Linux
   `systemctl start/stop ftpup`），需要**高权限**（Windows 管理员、Linux root/polkit）。
   无权限时面板按钮**置灰并显示明确原因**，绝不静默失败；历史与统计照常可用。
@@ -225,6 +233,28 @@ Linux 服务同样没有会话总线，必须依赖桌面用户会话中的 `ftp
 - 若 `watch.dirs` 为空或全部无效，则回退到 `watch.dir`。
 - 两者都没有有效项时退出码 2。
 - `install` 只校验语法，不要求目录已存在，便于先装服务、后挂载数据目录。
+
+### 面板配置编辑
+
+桌面面板的「配置」页覆盖上表**全部配置段**（`general` / `watch` / `remote` / `delete` /
+`report` / `history` / `notify` / `ui` / `control` / `smtp`）。字段 schema（类型 / 枚举 /
+默认值 / 是否脱敏 / 生效分级 / 校验）是 `internal/config` 的**单一真源**，经 `GET /api/config`
+下发；面板只负责渲染，编辑即时校验，硬错误（语法 / 枚举 / 范围 / 必填 / 跨字段）阻塞保存，
+机器事实（如 watch 根不存在）只作软警告。保存以**保注释原子写**（临时文件 + rename）写回
+`ftpup.toml`，失败时原文件不变。
+
+每个字段带**生效分级** badge，决定改动何时生效：
+
+- `普通`（热生效）：运行中的 daemon 活读，保存后经控制通道 `reload` 立即生效。
+- `需重启守护进程`：在 daemon 启动时被快照（`watch.*`、`remote` 连接类、`report.delivery`、
+  `smtp.*`、`general.*`、`control.enabled` 等），需重启 `ftpup` 服务；面板提供「重启服务」。
+- `需重启代理`：属桌面代理自身（`ui.*`、`notify.min_interval`），需重启 `ftpup agent`。
+- `未生效`：当前无运行时效果（`remote.host_key_check` / `remote.passive`）。
+- `只读(口令)`：口令**值**只读，仅显示「已设置 / 未设置」（守护进程未运行时显示「未知」）；
+  `*_password_env` 是变量名，属可编辑的普通项。
+
+保存与生效解耦：写盘独立且永远落盘；`reload` 尽力而为，daemon 未运行或通道不可用时提示
+「下次启动生效」，不回滚文件。设计依据见 `docs/adr/0006-panel-config-editing.md`。
 
 ### 环境变量
 
@@ -336,12 +366,13 @@ sudo systemctl status ftpup
 8. **历史查询**：`ftpup history` / `ftpup stats` 只读打开 state database，支持文件名
    模糊搜索、时间范围、状态过滤与 JSON/CSV 输出；`stats` 按配置时区的自然日聚合，
    传输量只累计 `ok` + `overwritten`。
-9. **桌面代理**：`ftpup agent` 在用户会话中编排通知轮询、只读面板、系统托盘与控制
+9. **桌面代理**：`ftpup agent` 在用户会话中编排通知轮询、面板、系统托盘与控制
    客户端；一个进程同时提供通知、面板与托盘，取代原先仅做通知的 `notify`。
-10. **面板与控制**：面板只读展示历史 / 统计 / 最近通知 / 运行状态，数据来自只读
-    打开的 state database（`OpenReadOnly`，不建表、不迁移、不写库）。功能级控制（暂停
-    / 恢复 / 立即重试 / 立即上报 / 状态）经本机控制通道作用于运行中的 daemon；进程级
-    启停经平台服务管理器执行，无权限时按钮置灰并说明原因。`ui.enabled = false` 时
+10. **面板与控制**：面板展示历史 / 统计 / 最近通知 / 运行状态（数据来自只读
+    打开的 state database：`OpenReadOnly`，不建表、不迁移、不写库），并提供「配置」页
+    查看 / 编辑配置。功能级控制（暂停 / 恢复 / 立即重试 / 立即上报 / `reload` / 状态）
+    经本机控制通道作用于运行中的 daemon；进程级启停经平台服务管理器执行，无权限时按钮
+    置灰并说明原因。`ui.enabled = false` 时
     `agent` 只显示通知，不启动面板与托盘。
 11. **实时状态**：面板通过控制通道的 `status` 指令按需获取 daemon 内存中的在途上传、
     队列深度与连接状态（不落库、不改 schema），约每 2 秒刷新；daemon 未运行或
@@ -381,6 +412,13 @@ sudo systemctl status ftpup
     自动降级，仅托盘缺失，面板与通知照常；`ui.tray = false` 也会关闭托盘。
   - 控制按钮置灰：`control.enabled = false` 时功能级控制关闭；进程级启停无权限（Windows
     非管理员、Linux 无 polkit/root）时按钮置灰，提示原因，历史与统计不受影响。
+  - 面板保存配置失败：错误区给出可读原因——硬校验不通过（原文件不变，按提示改正字段）、
+    配置文件被外部改动（提示「已被外部修改」并要求确认覆盖，绝不静默覆盖）、无写权限
+    （`/etc/ftpup/ftpup.toml` 属服务账户 / root 时以桌面用户保存会失败，提示「无写入权限…」，
+    原文件不变）。面板与 API 永不写入口令**值**。
+  - 面板「重启服务」置灰：与进程级启停同因——无权限（Windows 非管理员、Linux 无 polkit/root）
+    时按钮置灰并显示原因；`control.enabled = false` 或 daemon 未运行时功能级控制（含 `reload`）
+    不可用，保存仍成功落盘并提示「下次启动生效」，不回滚文件。
   - 控制指令无响应：daemon 未运行或控制通道不可用；面板显示「未运行」并只记日志，不影响
     上传、删除与批次发送。
   - `history` / `stats` 报数据库不存在：错误信息会打印解析到的路径，检查 `-config`
@@ -412,16 +450,24 @@ sudo systemctl status ftpup
   `ignore_patterns` 或将其显式排除。
 - 校验仅比较远程 size，不做内容哈希（FTP 无标准化校验命令）；`verify_retries` 只缓解
   元数据延迟，不保证内容一致。
-- 面板与本地控制通道仅限本机：面板只监听回环地址并要求 token（`GET /api/status` 等状态
-  端点不对外暴露），控制通道由操作系统按用户隔离；无配置热加载、当前仅一个生效远程目标。
+- 面板与本地控制通道仅限本机：面板只监听回环地址并要求 token（`GET` / `POST /api/config`
+  等端点不对外暴露），控制通道由操作系统按用户隔离；配置经控制通道 `reload` 热生效
+  （见「面板配置编辑」）；当前仅一个生效远程目标。
 - 桌面通知支持 Windows 与 Linux；需要用户会话中运行 `ftpup agent`（未运行时事件保留
   最多 7 天，代理启动后补显）。Windows toast 以 Windows PowerShell 的 AppID 显示；
   Linux 依赖 `notify-send`（`libnotify-bin`）与 freedesktop 通知服务，GNOME 横幅显示在
   顶部居中（位置由桌面环境决定，非应用可控），并受系统通知/“请勿打扰”设置影响。
   macOS 等其他平台 `agent` 命令退出码 2。Linux 上 daemon 与代理需使用同一用户（或
   自行配置共享组权限）以共享 `state_db`。
-- 面板为只读：不能编辑配置或口令，也不能写回远程；控制仅限功能级（暂停 / 恢复 /
-  立即重试 / 立即上报）与进程级启停。进程级启停需权限，无权限时按钮置灰并说明原因。
+- 面板可**编辑配置**（口令**值**仍只读），但不能写回远程。配置经控制通道 `reload` 热生效：
+  `普通`（热生效）字段立即生效；`需重启守护进程`（`watch.*`、`remote` 连接类、
+  `report.delivery`、`smtp.*`、`general.*`、`control.enabled` 等）与 `需重启代理`（`ui.*`、
+  `notify.min_interval`）字段分别需重启对应进程；`未生效`（`remote.host_key_check` /
+  `remote.passive`）字段标注「未生效」。控制仍含功能级（暂停 / 恢复 / 立即重试 / 立即上报 /
+  `reload`）与进程级启停。`/etc/ftpup/ftpup.toml` 属服务账户 / root 时，桌面用户保存会因
+  权限失败，按显式提示 + 「重启服务」置灰处理。进程级启停需权限，无权限时按钮置灰并说明
+  原因。（「面板只读」「无配置热加载」两条已由 **ADR-0006** 取代，见
+  `docs/adr/0006-panel-config-editing.md`。）
 - 托盘 Windows 必交、Linux best-effort：非 Ubuntu 的原生 GNOME 需手动安装
   AppIndicator 扩展；无托盘宿主时降级为「仅面板 + 通知」，不影响其余功能。
 - 无桌面会话的 Linux 服务器只保留命令行能力（面板、托盘、通知均依赖用户会话）。
@@ -464,6 +510,21 @@ Windows PowerShell 等价：`.\build.ps1 build|test|vet|dist`。Linux shell 等�
   确认 `SIGTERM` 优雅关闭。
 - 内存抽查：空载 `Get-Process ftpup` / `ps -o rss` 常驻 <30MB。
 
+### 面板配置编辑（`.scratch/panel-config/spec.md`）
+
+自动化覆盖：
+
+| AC | 覆盖 |
+|---|---|
+| 配置 schema 单一真源、不漏字段、分级正确 | `internal/config` `TestSchemaCoversEveryConfigField` / `TestSchemaTiersMatchSpec` / `TestSchemaDefaultsAndTypes` |
+| `GET /api/config` 契约：值 / schema / 分级 / 口令脱敏 / 降级未知 | `internal/web` `config_test.go` |
+| `POST /api/config`：保注释原子写、硬/软校验、外部改动确认覆盖 | `internal/config` `edit_test.go`；`internal/web` `config_write_test.go` |
+| 无写权限 → 403 且原文件不变、消息不含 OS 路径 | `internal/web` `TestConfigSavePermissionDenied` |
+| `reload` 热生效与 `applied` / `restart_required` 回报、失败不改内存 | `internal/control` `TestReloadRoundTrip`；`internal/app` `reload_test.go` |
+| 进程级控制无权限：`controllable=false` + 原因（面板据此置灰「重启服务」） | `internal/web` `TestServiceReportsUncontrollableReason` / `TestServiceActionRejectedWhenUncontrollable` |
+
+手工项：见下文「配置编辑手工冒烟」。
+
 桌面通知与历史查询手工冒烟：
 
 - 前台与服务两种模式下各触发一次单文件上传与一次批次发送，确认分别出现单文件通知
@@ -499,3 +560,23 @@ Windows PowerShell 等价：`.\build.ps1 build|test|vet|dist`。Linux shell 等�
   确认托盘可用，非 Ubuntu 原生 GNOME 需装 AppIndicator 扩展。
 - 安全抽查：面板仅 `http://127.0.0.1:<port>/` 可访问，换用局域网 IP 或伪造 `Origin`
   被拒；不带 `X-FTPUP-Token` 的 `/api/*` 请求返回 401，页面与 API 均不出现明文口令。
+
+配置编辑手工冒烟：
+
+- 查看：打开「配置」页，确认 10 个配置段（`general` / `watch` / `remote` / `delete` /
+  `report` / `history` / `notify` / `ui` / `control` / `smtp`）的全部字段都显示当前值、
+  默认值提示与生效分级 badge；`remote.host_key_check` / `remote.passive` 标「未生效」；
+  口令字段显示「已设置 / 未设置」，daemon 未运行时显示「未知」。
+- 编辑：文本 / 数字 / 开关 / 枚举下拉 / 可编辑下拉各类型控件正确渲染并带输入提示；
+  输入非法值（枚举越界 / 数字格式错误 / 必填留空 / 语法错误）时即时给出错误、保存按钮置灰。
+- 保存：改字段后保存，确认 `ftpup.toml` 注释与排版保留、写回为原子替换（过程无半截文件）；
+  另开编辑器改同一文件后再保存，确认提示「配置文件已被外部修改」并要求确认覆盖（不静默覆盖）。
+- reload（`普通` 字段）：保存后顶部横幅显示「已热生效 N 项 / 需重启守护进程 M 项 / 需重启
+  代理 K 项」；daemon 运行时 hot 字段行为立即改变；daemon 停止时保存仍成功并提示「下次启动
+  生效」，文件不回滚。
+- 重启服务（`需重启守护进程`）：M > 0 时出现「重启服务」按钮；有权限时点击重启服务并确认
+  改动生效；无权限时按钮置灰并显示原因。
+- 代理字段（`需重启代理`）：改动 `ui.*` / `notify.min_interval` 后横幅提示「需重启代理生效：
+  <字段>」，重启 `ftpup agent` 后生效。
+- 「只看需重启项」：勾选后只显示 `需重启守护进程` / `需重启代理` 字段，整段无命中时该段隐藏；
+  取消勾选恢复全部字段。
