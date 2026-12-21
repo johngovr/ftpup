@@ -23,13 +23,18 @@ ftpup 领域术语（与 spec 第 3 节同步）。
 | skipped_same | 远程已有同 size 且 mtime 在容差内的文件，未重复传输。 |
 | skipped_exists | 远程已有同名文件且策略为 skip，未传输。 |
 | overwritten | 远程已有同名文件且策略为 overwrite，已覆盖上传。 |
-| pending_delete | 已上传成功、等待 `after_upload` 后删除的本地文件记录。 |
-| delete enabled / 删除开关 | `delete.enabled`（默认 true）：关闭后上传成功不删除本地文件，
+| pending_delete | 已调度、等待 `after_upload` 后删除的本地文件记录；每条记录持久化删除来源（`skipped_same` / `ok` / `overwritten`）。 |
+| delete enabled / 删除开关 | `delete.enabled`（默认 true）：关闭后不删除任何本地文件，
   启动时清空存量 `pending_delete`，watch dir 只增不减。 |
+| delete.skipped_same | `delete.skipped_same`（默认 true）：`delete.enabled = true` 时，
+  `skipped_same`（远端已相同）是否也调度删除本地源文件；其删除日志为 WARN 且含本地路径，
+  与实际上传的 INFO 删除日志区分。`skipped_exists` / `failed` 永不调度删除。 |
 | pending_report | 已产生结果、`reported_at` 为空、等待组成下一批报告上报的上传历史记录。 |
-| stall timeout | 单次尝试连续 `stall_timeout_seconds` 无进度即判定停滞并断连。 |
+| stall timeout | 单次尝试连续 `stall_timeout_seconds` 无进度即判定停滞并断连；只管数据阶段。 |
+| response timeout | `response_timeout_seconds`（默认 60，必须 > 0）：约束连接建立后的握手、欢迎语、登录与特性协商、`Stat`/`MkdirAll`/`Rename`、数据连接建立等待等控制响应阶段；超时按超时错误处理并触发缓存连接失效。 |
+| log flush interval | `general.log_flush_interval`（默认 `10s`）：日志文件周期 `Sync` 的间隔；`0` 表示禁用周期刷盘，轮转与退出仍会刷盘。 |
 | opportunistic TLS / explicit-if-available | `protocol=ftp` 时的尽力加密模式：优先显式 `AUTH TLS`，仅当服务器以 5xx 拒绝时回退明文；`ftps` 不属于此模式，仍强制加密。 |
-| 缓存连接失效 | FTP 操作遇到连接级错误（broken pipe/reset/EOF）时丢弃缓存的控制连接，下一次操作自动重连，避免在死连接上反复失败。 |
+| 缓存连接失效 | FTP 操作出错（含 broken pipe/reset/EOF、Windows `wsasend`/`wsarecv`/`aborted by the software`）后丢弃缓存的控制/数据连接，下一次操作自动重连；SFTP 同理，且每次失败重试前强制重建 Target/连接。 |
 | notification event / 通知事件 | daemon 产生的待显示通知记录，分单文件完成（file）与批次汇总（batch）两类；持久化后由通知代理显示。 |
 | notify agent / 通知代理 | 运行在交互用户会话中的进程（`ftpup notify`），轮询通知事件并显示桌面通知：Windows 用 PowerShell toast（右下角），Linux 用 `notify-send` 调 freedesktop 通知服务（GNOME 顶部居中）；服务模式位于 session 0 / 无会话总线，daemon 自身不能显示 UI。 |
 | transferred bytes / 传输量 | 统计口径：状态为 `ok` 或 `overwritten` 的记录 `size` 之和；`skipped_*` 与 `failed` 不计入。 |

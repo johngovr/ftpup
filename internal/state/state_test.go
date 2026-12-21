@@ -129,7 +129,7 @@ func TestMissingDatabaseStartsEmpty(t *testing.T) {
 
 func TestIncrementDeleteAttempts(t *testing.T) {
 	s := openStore(t, filepath.Join(testutil.TempDir(t), "s.db"))
-	if err := s.AddPendingDelete("a", time.Now()); err != nil {
+	if err := s.AddPendingDelete("a", time.Now(), StatusOK); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.IncrementDeleteAttempts("a"); err != nil {
@@ -387,6 +387,105 @@ func TestNotificationPruneByCreation(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("pruned = %d, want 1", n)
+	}
+}
+
+func TestPendingDeleteSourcePersisted(t *testing.T) {
+	s := openStore(t, filepath.Join(testutil.TempDir(t), "s.db"))
+	now := time.Now().Truncate(time.Millisecond)
+	if err := s.AddPendingDelete("same.txt", now, StatusSkippedSame); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddPendingDelete("ok.txt", now, StatusOK); err != nil {
+		t.Fatal(err)
+	}
+	deletes, err := s.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 2 {
+		t.Fatalf("deletes = %+v", deletes)
+	}
+	if deletes[0].Path != "same.txt" || deletes[0].Source != StatusSkippedSame {
+		t.Fatalf("first delete = %+v, want source skipped_same", deletes[0])
+	}
+	if deletes[1].Path != "ok.txt" || deletes[1].Source != StatusOK {
+		t.Fatalf("second delete = %+v, want source ok", deletes[1])
+	}
+
+	// Re-adding an existing path updates its source and upload time while
+	// preserving delete attempts.
+	if err := s.IncrementDeleteAttempts("same.txt"); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(time.Minute)
+	if err := s.AddPendingDelete("same.txt", later, StatusOverwritten); err != nil {
+		t.Fatal(err)
+	}
+	deletes, err = s.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 2 || deletes[0].Path != "same.txt" ||
+		deletes[0].Source != StatusOverwritten || deletes[0].Attempts != 1 ||
+		!deletes[0].UploadedAt.Equal(later) {
+		t.Fatalf("updated delete = %+v", deletes)
+	}
+}
+
+func TestSchemaUpgradeFromV2PreservesPendingDeletes(t *testing.T) {
+	dir := testutil.TempDir(t)
+	path := filepath.Join(dir, "s.db")
+	raw, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`
+CREATE TABLE pending_delete (
+	path TEXT PRIMARY KEY,
+	uploaded_at INTEGER NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0
+);
+PRAGMA user_version = 2;`); err != nil {
+		t.Fatal(err)
+	}
+	uploaded := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	if _, err := raw.Exec(`INSERT INTO pending_delete (path, uploaded_at, attempts) VALUES (?, ?, ?)`,
+		filepath.Join(dir, "old.txt"), uploaded.UnixMilli(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := openStore(t, path)
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
+	}
+	deletes, err := s.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 1 {
+		t.Fatalf("pending deletes = %+v, want 1 preserved row", deletes)
+	}
+	if deletes[0].Path != filepath.Join(dir, "old.txt") || deletes[0].Source != StatusOK ||
+		deletes[0].Attempts != 2 || !deletes[0].UploadedAt.Equal(uploaded) {
+		t.Fatalf("migrated delete = %+v", deletes[0])
+	}
+	if err := s.AddPendingDelete("new-same.txt", uploaded, StatusSkippedSame); err != nil {
+		t.Fatal(err)
+	}
+	deletes, err = s.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 2 || deletes[1].Source != StatusSkippedSame {
+		t.Fatalf("new source not persisted after migration: %+v", deletes)
 	}
 }
 

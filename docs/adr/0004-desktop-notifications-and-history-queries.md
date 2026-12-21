@@ -88,5 +88,8 @@ accepted
 - `notify.include_skipped = false` 时跳过结果不产生事件，但 `upload_record` 仍按原逻辑
   记录全部结果。
 - 查询命令与 daemon 并发依赖 SQLite WAL；`history.retention_days` 会缩小可查询范围。
+- 后续 daemon-reliability 变更把 `schemaVersion` 升到 3：为 `pending_delete` 增量
+  增加 `source` 列（`ALTER TABLE ... ADD COLUMN ... DEFAULT 'ok'`），仍是纯增量迁移，
+  旧库升级后既有记录按已上传（`ok`）语义处理，与本 ADR 的增量迁移策略一致。
 - 新增 `notify` / `history` / `stats` 子命令与 `[notify]` 配置段，需要更新 README、
   `ftpup.toml.example` 与 `GLOSSARY.md`（已同步）。

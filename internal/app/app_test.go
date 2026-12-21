@@ -371,7 +371,7 @@ func TestRecoverClearsStalePendingDeletesWhenDisabled(t *testing.T) {
 	a, store, _ := newTestApp(t, cfg, uploader.NewFakeFS())
 
 	// Simulate rows left over from a run with deletion enabled.
-	if err := store.AddPendingDelete(filepath.Join(dir, "old.txt"), time.Now()); err != nil {
+	if err := store.AddPendingDelete(filepath.Join(dir, "old.txt"), time.Now(), state.StatusOK); err != nil {
 		t.Fatal(err)
 	}
 
@@ -833,5 +833,260 @@ func TestShutdownEmitsBatchNotificationForInFlightBatch(t *testing.T) {
 	}
 	if !strings.Contains(batch.Title, "批次 #1") || !strings.Contains(batch.Body, "文件数: 1") {
 		t.Fatalf("batch notification = %+v", batch)
+	}
+}
+
+type memLogger struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (m *memLogger) logf(level, format string, args ...any) {
+	m.mu.Lock()
+	m.lines = append(m.lines, level+" "+fmt.Sprintf(format, args...))
+	m.mu.Unlock()
+}
+
+func (m *memLogger) Debugf(format string, args ...any) { m.logf("DEBUG", format, args...) }
+func (m *memLogger) Infof(format string, args ...any)  { m.logf("INFO", format, args...) }
+func (m *memLogger) Warnf(format string, args ...any)  { m.logf("WARN", format, args...) }
+func (m *memLogger) Errorf(format string, args ...any) { m.logf("ERROR", format, args...) }
+
+func (m *memLogger) has(level, substr string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.lines {
+		if strings.HasPrefix(l, level+" ") && strings.Contains(l, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func newTestAppWithLog(t *testing.T, cfg *config.Config, fs *uploader.FakeFS) (*App, *state.Store, *memLogger) {
+	t.Helper()
+	store, err := state.Load(cfg.General.StateDB, cfg.General.Location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log := &memLogger{}
+	a := New(cfg, store, fs.Factory(), &fakeMailer{}, log)
+	return a, store, log
+}
+
+func TestUploadBeginLoggedAtInfo(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	fs := uploader.NewFakeFS()
+	a, _, log := newTestAppWithLog(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	local := filepath.Join(watch, "a.txt")
+	writeFile(t, local, "hello")
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusOK {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	if !log.has("INFO", "upload begin local="+local) {
+		t.Fatal("missing INFO upload begin line")
+	}
+}
+
+func TestSkippedFilesDoNotLogUploadBegin(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	fs := uploader.NewFakeFS()
+	a, _, log := newTestAppWithLog(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	same := filepath.Join(watch, "same.txt")
+	info := writeFile(t, same, "hello")
+	fs.Put("/upload/same.txt", info.Size(), info.ModTime())
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, same)
+	if r.item.Status != state.StatusSkippedSame {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	if log.has("INFO", "upload begin") {
+		t.Fatal("skipped_same produced an upload begin INFO line")
+	}
+	if !log.has("DEBUG", "skipped_same local="+same) {
+		t.Fatal("missing DEBUG skipped_same details line")
+	}
+	if !log.has("DEBUG", "local_size=5") || !log.has("DEBUG", "remote_size=5") {
+		t.Fatal("DEBUG skipped_same line lacks size/mtime details")
+	}
+
+	exists := filepath.Join(watch, "exists.txt")
+	writeFile(t, exists, "hello")
+	fs.Put("/upload/exists.txt", info.Size()+100, info.ModTime())
+	cfg.Remote.ExistPolicy = "skip"
+	target2, _ := fs.Factory()()
+	if r := a.process(context.Background(), target2, exists); r.item.Status != state.StatusSkippedExists {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	if log.has("INFO", "upload begin") {
+		t.Fatal("skipped_exists produced an upload begin INFO line")
+	}
+}
+
+func TestDeleteSkippedSameLogsWarnWithLocalPath(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	fs := uploader.NewFakeFS()
+	a, store, log := newTestAppWithLog(t, cfg, fs)
+	clock := &fakeClock{t: time.Now()}
+	a.SetClock(clock)
+
+	local := filepath.Join(watch, "same.txt")
+	info := writeFile(t, local, "hello")
+	fs.Put("/upload/same.txt", info.Size(), info.ModTime())
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusSkippedSame {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	a.handleResult(r)
+
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 1 || deletes[0].Source != state.StatusSkippedSame {
+		t.Fatalf("pending deletes = %+v, want one skipped_same source", deletes)
+	}
+
+	clock.Advance(cfg.Delete.AfterUpload.D() + time.Minute)
+	a.processDeletes(clock.Now())
+	if _, err := os.Stat(local); !os.IsNotExist(err) {
+		t.Fatalf("skipped_same local file not deleted: %v", err)
+	}
+	if !log.has("WARN", "deleted "+local+" after skipped_same") {
+		t.Fatal("missing WARN deletion log with local path for skipped_same")
+	}
+	if log.has("INFO", "deleted "+local+" after upload") {
+		t.Fatal("skipped_same deletion must not be logged at INFO")
+	}
+}
+
+func TestDeleteUploadedLogsInfo(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	fs := uploader.NewFakeFS()
+	a, store, log := newTestAppWithLog(t, cfg, fs)
+	clock := &fakeClock{t: time.Now()}
+	a.SetClock(clock)
+
+	local := filepath.Join(watch, "new.txt")
+	writeFile(t, local, "hello")
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusOK {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	a.handleResult(r)
+
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 1 || deletes[0].Source != state.StatusOK {
+		t.Fatalf("pending deletes = %+v, want one ok source", deletes)
+	}
+
+	clock.Advance(cfg.Delete.AfterUpload.D() + time.Minute)
+	a.processDeletes(clock.Now())
+	if !log.has("INFO", "deleted "+local+" after upload") {
+		t.Fatal("missing INFO deletion log for uploaded file")
+	}
+}
+
+func TestDeleteSkippedSameDisabled(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Delete.SkippedSame = false
+	fs := uploader.NewFakeFS()
+	a, store, _ := newTestAppWithLog(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	local := filepath.Join(watch, "same.txt")
+	info := writeFile(t, local, "hello")
+	fs.Put("/upload/same.txt", info.Size(), info.ModTime())
+	target, _ := fs.Factory()()
+	r := a.process(context.Background(), target, local)
+	if r.item.Status != state.StatusSkippedSame {
+		t.Fatalf("status = %s", r.item.Status)
+	}
+	a.handleResult(r)
+
+	deletes, err := store.PendingDeletes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 0 {
+		t.Fatalf("pending deletes = %d, want 0 when delete.skipped_same = false", len(deletes))
+	}
+}
+
+type failingTarget struct{ closed *int }
+
+func (t *failingTarget) Stat(context.Context, string) (uploader.RemoteFile, error) {
+	return uploader.RemoteFile{}, uploader.ErrNotExist
+}
+func (t *failingTarget) MkdirAll(context.Context, string) error { return nil }
+func (t *failingTarget) Upload(context.Context, string, string, uploader.UploadOptions) error {
+	return errors.New("boom")
+}
+func (t *failingTarget) Rename(context.Context, string, string) error { return nil }
+func (t *failingTarget) Close() error {
+	*t.closed = *t.closed + 1
+	return nil
+}
+
+func TestFailedAttemptRetriesWithFreshTarget(t *testing.T) {
+	dir := testutil.TempDir(t)
+	watch := filepath.Join(dir, "inbox")
+	cfg := testConfig(t, watch, filepath.Join(dir, "failed"))
+	cfg.Remote.Retries = 1
+	fs := uploader.NewFakeFS()
+	a, _, log := newTestAppWithLog(t, cfg, fs)
+	a.SetClock(&fakeClock{t: time.Now()})
+
+	local := filepath.Join(watch, "a.txt")
+	writeFile(t, local, "hello")
+	fresh, _ := fs.Factory()()
+
+	closed := 0
+	calls := 0
+	factory := func() (uploader.Target, error) {
+		calls++
+		if calls == 1 {
+			return &failingTarget{closed: &closed}, nil
+		}
+		return fresh, nil
+	}
+
+	r := a.processWithFactory(context.Background(), nil, factory, local)
+	if r.item.Status != state.StatusOK {
+		t.Fatalf("status = %s, want ok", r.item.Status)
+	}
+	if calls != 2 {
+		t.Fatalf("factory calls = %d, want 2 (fresh target per attempt)", calls)
+	}
+	if closed != 1 {
+		t.Fatalf("failed target closes = %d, want 1", closed)
+	}
+	if r.target == nil {
+		t.Fatal("result target is nil after successful retry")
+	}
+	if !log.has("WARN", "attempt 1/2 failed") {
+		t.Fatal("missing WARN for the first failed attempt")
 	}
 }

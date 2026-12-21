@@ -8,6 +8,7 @@ log_file        = "logs/ftpup.log"    # relative to this file's directory
 log_level       = "info"              # debug|info|warn|error
 log_max_size_mb = 10
 log_max_backups = 5
+log_flush_interval = "10s"           # 0 = disable periodic flush; logs still flush on rotate/close
 state_db        = "ftpup.state.db"    # SQLite state/history database
 
 [watch]
@@ -42,6 +43,7 @@ preserve_relative_path  = false          # true = 保留本地子目录（base_p
 atomic_upload           = true
 mtime_tolerance_seconds = 2
 connect_timeout_seconds = 15
+response_timeout_seconds = 60            # handshake/login/Stat/MkdirAll/Rename control-phase timeout; must be > 0
 stall_timeout_seconds   = 60
 retries                 = 3
 retry_backoff           = ["5s", "30s", "2m"]
@@ -53,6 +55,7 @@ failed_dir              = ""             # empty = <watch dir>/../ftpup-failed (
 enabled         = true   # false = 上传成功后保留本地文件
 after_upload   = "5m"
 retry_interval = "1m"
+skipped_same   = true    # 远端已相同（skipped_same）时是否也删除本地文件；来源为 skipped_same 的删除以 WARN 记录
 
 [report]
 batch_size        = 50

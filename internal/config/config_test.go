@@ -60,6 +60,18 @@ func TestLoadDefaultsAndPaths(t *testing.T) {
 	if !cfg.Delete.Enabled {
 		t.Fatal("delete.enabled defaults to true")
 	}
+	if !cfg.Delete.SkippedSame {
+		t.Fatal("delete.skipped_same defaults to true")
+	}
+	if cfg.General.LogFlushInterval.D() != 10*time.Second {
+		t.Fatalf("log_flush_interval = %v, want 10s", cfg.General.LogFlushInterval.D())
+	}
+	if cfg.Remote.ResponseTimeoutSeconds != 60 || cfg.Remote.ResponseTimeout() != 60*time.Second {
+		t.Fatalf("response_timeout_seconds = %d (%v), want 60", cfg.Remote.ResponseTimeoutSeconds, cfg.Remote.ResponseTimeout())
+	}
+	if cfg.Remote.Retries != 3 {
+		t.Fatalf("retries default = %d, want 3", cfg.Remote.Retries)
+	}
 	if len(cfg.Remote.RetryBackoffDurations) != 3 || cfg.Remote.RetryBackoffDurations[2] != 2*time.Minute {
 		t.Fatalf("backoff = %v", cfg.Remote.RetryBackoffDurations)
 	}
@@ -159,6 +171,75 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"opportunistic tls on ftps", inject(minimal, `host = "example.com"`, "protocol = \"ftps\"\ntls = \"explicit-if-available\""), "explicit-if-available"},
 		{"bad log level", strings.ReplaceAll(minimal, "%WATCH%", "x") + "\n[general]\nlog_level = \"trace\"\n", "log_level"},
 		{"bad retention", strings.ReplaceAll(minimal, "%WATCH%", "x") + "\n[history]\nretention_days = -1\n", "history.retention_days"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestReliabilityConfig(t *testing.T) {
+	base := strings.ReplaceAll(minimal, "%WATCH%", filepath.ToSlash(testutil.TempDir(t)))
+
+	t.Run("defaults and explicit zero flush interval", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, base))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.General.LogFlushInterval.D() != 10*time.Second {
+			t.Fatalf("default log_flush_interval = %v", cfg.General.LogFlushInterval.D())
+		}
+		if cfg.Remote.ResponseTimeoutSeconds != 60 || !cfg.Delete.SkippedSame {
+			t.Fatalf("defaults not applied: remote=%+v delete=%+v", cfg.Remote, cfg.Delete)
+		}
+
+		body := base + "\n[general]\nlog_flush_interval = \"0s\"\n"
+		cfg, err = Load(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("Load zero flush interval: %v", err)
+		}
+		if cfg.General.LogFlushInterval.D() != 0 {
+			t.Fatalf("log_flush_interval = %v, want 0", cfg.General.LogFlushInterval.D())
+		}
+	})
+
+	t.Run("overrides", func(t *testing.T) {
+		body := inject(base, `host = "example.com"`, "response_timeout_seconds = 7") + `
+[general]
+log_flush_interval = "5s"
+
+[delete]
+skipped_same = false
+`
+		cfg, err := Load(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("Load overrides: %v", err)
+		}
+		if cfg.General.LogFlushInterval.D() != 5*time.Second {
+			t.Fatalf("log_flush_interval = %v", cfg.General.LogFlushInterval.D())
+		}
+		if cfg.Remote.ResponseTimeoutSeconds != 7 || cfg.Remote.ResponseTimeout() != 7*time.Second {
+			t.Fatalf("response timeout = %d", cfg.Remote.ResponseTimeoutSeconds)
+		}
+		if cfg.Delete.SkippedSame {
+			t.Fatal("delete.skipped_same override to false ignored")
+		}
+	})
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"negative flush interval", base + "\n[general]\nlog_flush_interval = \"-1s\"\n", "log_flush_interval"},
+		{"malformed flush interval", base + "\n[general]\nlog_flush_interval = \"soon\"\n", "log_flush_interval"},
+		{"zero response timeout", inject(base, `host = "example.com"`, "response_timeout_seconds = 0"), "response_timeout_seconds"},
+		{"negative response timeout", inject(base, `host = "example.com"`, "response_timeout_seconds = -5"), "response_timeout_seconds"},
+		{"malformed response timeout", inject(base, `host = "example.com"`, `response_timeout_seconds = "fast"`), "response_timeout_seconds"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -121,6 +121,10 @@ type result struct {
 	moveFailed bool
 	aborted    bool
 	reconnect  bool
+	// target is the Target currently owned by this result after retries may
+	// have replaced it. Nil on final failure means the worker should drop its
+	// cached Target.
+	target uploader.Target
 }
 
 // Run starts the daemon and blocks until ctx is cancelled.
@@ -447,7 +451,8 @@ func (a *App) worker(ctx context.Context, jobs <-chan string, results chan<- res
 					continue
 				}
 			}
-			r := a.process(ctx, t, p)
+			r := a.processWithFactory(ctx, t, a.factory, p)
+			t = r.target
 			if r.reconnect && t != nil {
 				a.log.Debugf("reconnect: closing target after %s", p)
 				_ = t.Close()
@@ -459,11 +464,18 @@ func (a *App) worker(ctx context.Context, jobs <-chan string, results chan<- res
 }
 
 func (a *App) process(ctx context.Context, t uploader.Target, local string) result {
+	return a.processWithFactory(ctx, t, nil, local)
+}
+
+// processWithFactory runs upload attempts for one file. When a factory is
+// supplied, every failed attempt closes the current target so the next retry
+// dials a fresh connection instead of reusing a dead socket.
+func (a *App) processWithFactory(ctx context.Context, t uploader.Target, factory uploader.Factory, local string) result {
 	info, err := os.Stat(local)
 	if err != nil {
 		// File vanished before upload; nothing to report.
 		a.log.Debugf("skip local=%s: file vanished before upload (%v)", local, err)
-		return result{path: local}
+		return result{path: local, target: t}
 	}
 	start := a.clock.Now()
 	remote := a.remotePath(local)
@@ -483,8 +495,21 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 			a.log.Debugf("retry %s in %s (attempt %d/%d)", local, delay, attempts+1, a.cfg.Remote.Retries+1)
 			if !sleepCtx(ctx, delay) {
 				a.log.Debugf("retry backoff interrupted local=%s; abandon", local)
-				return result{path: local, aborted: true}
+				return result{path: local, aborted: true, target: t}
 			}
+		}
+		if t == nil && factory != nil {
+			nt, err := factory()
+			if err != nil {
+				lastErr = fmt.Errorf("create target: %w", err)
+				a.log.Warnf("upload %s create target failed (attempt %d/%d): %v",
+					local, attempts+1, a.cfg.Remote.Retries+1, lastErr)
+				attempts++
+				continue
+			}
+			a.log.Debugf("reconnect: created fresh target for %s (attempt %d/%d)",
+				local, attempts+1, a.cfg.Remote.Retries+1)
+			t = nt
 		}
 		attempts++
 		a.log.Debugf("upload attempt begin local=%s remote=%s attempt=%d/%d", local, remote, attempts, a.cfg.Remote.Retries+1)
@@ -494,16 +519,22 @@ func (a *App) process(ctx context.Context, t uploader.Target, local string) resu
 		}
 		if ctx.Err() != nil {
 			a.log.Debugf("upload interrupted local=%s attempt=%d reason=%v", local, attempts, ctx.Err())
-			return result{path: local, aborted: true}
+			return result{path: local, aborted: true, target: t}
 		}
 		a.log.Warnf("upload %s attempt %d/%d failed: %v", local, attempts, a.cfg.Remote.Retries+1, lastErr)
+		if factory != nil && t != nil {
+			a.log.Debugf("reconnect: closing target after failed attempt local=%s attempt=%d", local, attempts)
+			_ = t.Close()
+			t = nil
+		}
 	}
 
 	if lastErr == nil {
 		a.log.Debugf("process done local=%s status=%s attempts=%d elapsed=%s",
 			local, status, attempts, a.clock.Now().Sub(start).Round(time.Millisecond))
 		return result{
-			path: local,
+			path:   local,
+			target: t,
 			item: state.ReportItem{
 				Path:       local,
 				FileName:   filepath.Base(local),
@@ -556,7 +587,8 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 			remote, rf.Size, rf.ModTime.Format(time.RFC3339), info.Size(), info.ModTime().Format(time.RFC3339),
 			rf.ModTime.Sub(info.ModTime()).Round(time.Millisecond))
 		if sameSize && sameTime {
-			a.log.Debugf("remote %s: same size/mtime; skipped_same", remote)
+			a.log.Debugf("remote %s: same size/mtime; skipped_same local=%s remote=%s local_size=%d remote_size=%d local_mtime=%s remote_mtime=%s",
+				remote, local, remote, info.Size(), rf.Size, info.ModTime().Format(time.RFC3339), rf.ModTime.Format(time.RFC3339))
 			return state.StatusSkippedSame, nil
 		}
 		if a.cfg.Remote.ExistPolicy == "skip" {
@@ -581,7 +613,7 @@ func (a *App) attempt(ctx context.Context, t uploader.Target, local, remote stri
 }
 
 func (a *App) upload(ctx context.Context, t uploader.Target, local, remote string, size int64) error {
-	a.log.Debugf("upload begin local=%s remote=%s size=%d atomic=%t stall=%s",
+	a.log.Infof("upload begin local=%s remote=%s size=%d atomic=%t stall=%s",
 		local, remote, size, a.cfg.Remote.AtomicUpload, a.cfg.Remote.StallTimeout())
 	return t.Upload(ctx, local, remote, uploader.UploadOptions{
 		Size:         size,
@@ -606,10 +638,15 @@ func (a *App) handleResult(r result) {
 	var deleteAt *time.Time
 	if a.cfg.Delete.Enabled {
 		switch r.item.Status {
-		case state.StatusOK, state.StatusOverwritten, state.StatusSkippedSame:
+		case state.StatusOK, state.StatusOverwritten:
 			// Only delete when the remote copy is known to be our content.
 			t := a.clock.Now()
 			deleteAt = &t
+		case state.StatusSkippedSame:
+			if a.cfg.Delete.SkippedSame {
+				t := a.clock.Now()
+				deleteAt = &t
+			}
 		}
 	}
 	if deleteAt != nil {
@@ -796,8 +833,12 @@ func (a *App) processDeletes(now time.Time) {
 			continue
 		}
 		delete(a.lastDeleteTry, pd.Path)
-		a.log.Debugf("delete ok local=%s elapsed=%s", pd.Path, time.Since(started).Round(time.Millisecond))
-		a.log.Infof("deleted %s after upload", pd.Path)
+		a.log.Debugf("delete ok local=%s source=%s elapsed=%s", pd.Path, pd.Source, time.Since(started).Round(time.Millisecond))
+		if pd.Source == state.StatusSkippedSame {
+			a.log.Warnf("deleted %s after skipped_same: remote file already matched local size/mtime", pd.Path)
+		} else {
+			a.log.Infof("deleted %s after upload", pd.Path)
+		}
 	}
 }
 

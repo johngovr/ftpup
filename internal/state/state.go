@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 type Status string
 
@@ -53,6 +53,7 @@ type PendingDelete struct {
 	Path       string    `json:"path"`
 	UploadedAt time.Time `json:"uploaded_at"`
 	Attempts   int       `json:"attempts"`
+	Source     Status    `json:"source"`
 }
 
 // ReportItem is one upload result. It is both a pending e-mail row and a
@@ -175,12 +176,12 @@ func (s *Store) BatchSeq() (int, error) {
 
 // AddPendingDelete schedules a local file for delayed deletion. Re-adding an
 // existing path refreshes its upload time without resetting attempts.
-func (s *Store) AddPendingDelete(path string, uploadedAt time.Time) error {
+func (s *Store) AddPendingDelete(path string, uploadedAt time.Time, source Status) error {
 	db, err := s.conn()
 	if err != nil {
 		return err
 	}
-	return upsertPendingDelete(db, path, uploadedAt)
+	return upsertPendingDelete(db, path, uploadedAt, source)
 }
 
 func (s *Store) PendingDeletes() ([]PendingDelete, error) {
@@ -188,7 +189,7 @@ func (s *Store) PendingDeletes() ([]PendingDelete, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT path, uploaded_at, attempts FROM pending_delete ORDER BY rowid`)
+	rows, err := db.Query(`SELECT path, uploaded_at, attempts, source FROM pending_delete ORDER BY rowid`)
 	if err != nil {
 		return nil, fmt.Errorf("query pending deletes: %w", err)
 	}
@@ -198,10 +199,12 @@ func (s *Store) PendingDeletes() ([]PendingDelete, error) {
 	for rows.Next() {
 		var p PendingDelete
 		var uploadedMS int64
-		if err := rows.Scan(&p.Path, &uploadedMS, &p.Attempts); err != nil {
+		var source string
+		if err := rows.Scan(&p.Path, &uploadedMS, &p.Attempts, &source); err != nil {
 			return nil, fmt.Errorf("scan pending delete: %w", err)
 		}
 		p.UploadedAt = s.fromMS(uploadedMS)
+		p.Source = Status(source)
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -262,7 +265,7 @@ func (s *Store) RecordResult(item ReportItem, deleteAt *time.Time) error {
 		return err
 	}
 	if deleteAt != nil {
-		if err := upsertPendingDelete(tx, item.Path, *deleteAt); err != nil {
+		if err := upsertPendingDelete(tx, item.Path, *deleteAt, item.Status); err != nil {
 			return err
 		}
 	}
@@ -485,12 +488,16 @@ func insertReport(e execer, item ReportItem) error {
 	return nil
 }
 
-func upsertPendingDelete(e execer, path string, uploadedAt time.Time) error {
+func upsertPendingDelete(e execer, path string, uploadedAt time.Time, source Status) error {
+	if source == "" {
+		// Rows created before delete sources were tracked behaved as uploads.
+		source = StatusOK
+	}
 	_, err := e.Exec(`
-		INSERT INTO pending_delete (path, uploaded_at, attempts)
-		VALUES (?, ?, 0)
-		ON CONFLICT(path) DO UPDATE SET uploaded_at = excluded.uploaded_at`,
-		path, uploadedAt.UnixMilli())
+		INSERT INTO pending_delete (path, uploaded_at, attempts, source)
+		VALUES (?, ?, 0, ?)
+		ON CONFLICT(path) DO UPDATE SET uploaded_at = excluded.uploaded_at, source = excluded.source`,
+		path, uploadedAt.UnixMilli(), string(source))
 	if err != nil {
 		return fmt.Errorf("upsert pending delete: %w", err)
 	}
@@ -548,7 +555,8 @@ var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS pending_delete (
 		path TEXT PRIMARY KEY,
 		uploaded_at INTEGER NOT NULL,
-		attempts INTEGER NOT NULL DEFAULT 0
+		attempts INTEGER NOT NULL DEFAULT 0,
+		source TEXT NOT NULL DEFAULT 'ok'
 	)`,
 	`CREATE TABLE IF NOT EXISTS upload_record (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -599,6 +607,13 @@ func initSchema(db *sql.DB) error {
 			return fmt.Errorf("create schema: %w", err)
 		}
 	}
+	if version >= 1 && version < 3 {
+		// v2 pending_delete rows predate the delete source; treat them as
+		// ordinary uploaded-file deletions.
+		if err := addColumnIfMissing(db, "pending_delete", "source", `TEXT NOT NULL DEFAULT 'ok'`); err != nil {
+			return err
+		}
+	}
 	if version < schemaVersion {
 		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 			return fmt.Errorf("set schema version: %w", err)
@@ -606,6 +621,40 @@ func initSchema(db *sql.DB) error {
 	}
 	if _, err := db.Exec(`INSERT OR IGNORE INTO meta (name, value) VALUES ('batch_seq', '0')`); err != nil {
 		return fmt.Errorf("init batch seq: %w", err)
+	}
+	return nil
+}
+
+func addColumnIfMissing(db *sql.DB, table, column, definition string) error {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk); err != nil {
+			return fmt.Errorf("scan %s columns: %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s columns: %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition)); err != nil {
+		return fmt.Errorf("add %s.%s: %w", table, column, err)
 	}
 	return nil
 }

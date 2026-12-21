@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -255,10 +258,55 @@ func classify(err error, w *watchdog) error {
 	if w != nil && w.stalled.Load() {
 		return fmt.Errorf("%w: %v", ErrStalled, err)
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, ErrStalled) || errors.Is(err, ErrTimeout) ||
+		errors.Is(err, ErrNotExist) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, os.ErrDeadlineExceeded) || isTimeoutErr(err) {
 		return fmt.Errorf("%w: %v", ErrTimeout, err)
 	}
 	return err
+}
+
+// responseTimeout returns the configured control-response timeout with a safe
+// fallback for targets built directly in tests without config defaults.
+func responseTimeout(timeout, connect time.Duration) time.Duration {
+	if timeout > 0 {
+		return timeout
+	}
+	if connect > 0 {
+		return connect
+	}
+	return 60 * time.Second
+}
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrTimeout) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded") ||
+		strings.Contains(msg, "timeout")
+}
+
+// connectionFailure reports whether an operation error means the underlying
+// connection must not be reused.
+func connectionFailure(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return connDead(err) || isTimeoutErr(err)
 }
 
 // verifyBackoffUnit is the per-attempt backoff for remote verification. It is

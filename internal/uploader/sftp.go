@@ -50,49 +50,104 @@ func (t *sftpTarget) addr() string {
 	return net.JoinHostPort(t.cfg.Host, fmt.Sprintf("%d", t.cfg.Port))
 }
 
-func (t *sftpTarget) connect(ctx context.Context) (*sftp.Client, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.client != nil {
-		t.debugf("connect: reuse cached SFTP connection to %s", t.addr())
-		return t.client, nil
+func (t *sftpTarget) responseTimeout() time.Duration {
+	return responseTimeout(t.cfg.ResponseTimeout(), t.cfg.ConnectTimeout())
+}
+
+func (t *sftpTarget) connectTimeout() time.Duration {
+	if d := t.cfg.ConnectTimeout(); d > 0 {
+		return d
 	}
+	return t.responseTimeout()
+}
+
+// opDeadline computes the response deadline for one control operation.
+func (t *sftpTarget) opDeadline(ctx context.Context) time.Time {
+	deadline := time.Now().Add(t.responseTimeout())
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	return deadline
+}
+
+func (t *sftpTarget) connect(ctx context.Context) (*sftp.Client, net.Conn, error) {
+	t.mu.Lock()
+	if t.client != nil {
+		c, conn := t.client, t.conn
+		t.mu.Unlock()
+		t.debugf("connect: reuse cached SFTP connection to %s", t.addr())
+		return c, conn, nil
+	}
+	t.mu.Unlock()
 
 	auth, err := t.authMethods()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	t.debugf("connect: dialing SFTP %s", t.addr())
+	connectTimeout := t.connectTimeout()
 	sshCfg := &ssh.ClientConfig{
 		User:            t.cfg.User,
 		Auth:            auth,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // D4: intentionally skipped
-		Timeout:         t.cfg.ConnectTimeout(),
+		Timeout:         connectTimeout,
 	}
 
-	dialer := &net.Dialer{Timeout: t.cfg.ConnectTimeout()}
-	conn, err := dialer.DialContext(ctx, "tcp", t.addr())
+	dialer := &net.Dialer{Timeout: connectTimeout}
+	dialCtx, cancelDial := context.WithTimeout(ctx, connectTimeout)
+	conn, err := dialer.DialContext(dialCtx, "tcp", t.addr())
+	cancelDial()
 	if err != nil {
-		return nil, classify(err, nil)
+		return nil, nil, classify(err, nil)
 	}
-	_ = conn.SetDeadline(time.Now().Add(t.cfg.ConnectTimeout()))
+
+	// Bound the SSH handshake and SFTP session setup by the response timeout
+	// (or the caller's earlier deadline). Cancellation closes the socket so
+	// the blocking handshake returns immediately.
+	deadline := t.opDeadline(ctx)
+	_ = conn.SetDeadline(deadline)
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+
 	sconn, chans, reqs, err := ssh.NewClientConn(conn, t.addr(), sshCfg)
 	if err != nil {
+		stopClose()
 		_ = conn.Close()
-		return nil, fmt.Errorf("ssh handshake: %w", err)
+		return nil, nil, handshakeError(ctx, deadline, fmt.Errorf("ssh handshake: %w", err))
 	}
-	_ = conn.SetDeadline(time.Time{})
 	scConn := ssh.NewClient(sconn, chans, reqs)
 	sc, err := sftp.NewClient(scConn)
 	if err != nil {
-		_ = sconn.Close()
-		return nil, fmt.Errorf("sftp session: %w", err)
+		stopClose()
+		_ = scConn.Close()
+		_ = conn.Close()
+		return nil, nil, handshakeError(ctx, deadline, fmt.Errorf("sftp session: %w", err))
 	}
+	stopClose()
+	if err := ctx.Err(); err != nil {
+		_ = sc.Close()
+		_ = scConn.Close()
+		_ = conn.Close()
+		return nil, nil, classify(err, nil)
+	}
+	_ = conn.SetDeadline(time.Time{})
+
+	t.mu.Lock()
 	t.conn = conn
 	t.ssh = scConn
 	t.client = sc
+	t.mu.Unlock()
 	t.debugf("connected to SFTP %s", t.addr())
-	return sc, nil
+	return sc, conn, nil
+}
+
+func handshakeError(ctx context.Context, deadline time.Time, err error) error {
+	if ctx.Err() != nil {
+		return classify(ctx.Err(), nil)
+	}
+	if isTimeoutErr(err) || !time.Now().Before(deadline) {
+		return classify(fmt.Errorf("%w: %v", ErrTimeout, err), nil)
+	}
+	return classify(err, nil)
 }
 
 func (t *sftpTarget) authMethods() ([]ssh.AuthMethod, error) {
@@ -123,59 +178,117 @@ func (t *sftpTarget) authMethods() ([]ssh.AuthMethod, error) {
 
 func (t *sftpTarget) closeConn() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.client != nil {
-		_ = t.client.Close()
+	conn, sshConn, client := t.conn, t.ssh, t.client
+	t.conn, t.ssh, t.client = nil, nil, nil
+	t.mu.Unlock()
+	// Close the raw socket first so any goroutine blocked in the SSH/SFTP
+	// stack unblocks before the wrappers are closed.
+	if conn != nil {
+		_ = conn.Close()
 	}
-	if t.ssh != nil {
-		_ = t.ssh.Close()
+	if sshConn != nil {
+		_ = sshConn.Close()
 	}
-	if t.conn != nil {
-		_ = t.conn.Close()
+	if client != nil {
+		_ = client.Close()
 	}
-	t.client, t.ssh, t.conn = nil, nil, nil
 	t.debugf("closed SFTP connection to %s", t.addr())
 }
 
+func (t *sftpTarget) clearDeadline(conn net.Conn) {
+	t.mu.Lock()
+	same := t.conn == conn && conn != nil
+	t.mu.Unlock()
+	if same {
+		_ = conn.SetDeadline(time.Time{})
+	}
+}
+
+// withOp establishes/reuses the cached SFTP connection, bounds one control
+// operation by the response timeout and the caller's context, and drops the
+// cached connection whenever the operation fails so the next attempt
+// reconnects instead of reusing a dead session.
+func (t *sftpTarget) withOp(ctx context.Context, fn func(*sftp.Client) error) error {
+	if err := ctx.Err(); err != nil {
+		t.closeConn()
+		return classify(err, nil)
+	}
+	c, conn, err := t.connect(ctx)
+	if err != nil {
+		return classify(err, nil)
+	}
+	if err := ctx.Err(); err != nil {
+		t.closeConn()
+		return classify(err, nil)
+	}
+	deadline := t.opDeadline(ctx)
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.closeConn()
+		return classify(err, nil)
+	}
+	stop := context.AfterFunc(ctx, func() { t.closeConn() })
+	err = fn(c)
+	stop()
+	if err != nil {
+		t.closeConn()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return classify(ctxErr, nil)
+		}
+		if isTimeoutErr(err) || !time.Now().Before(deadline) {
+			return classify(fmt.Errorf("%w: %v", ErrTimeout, err), nil)
+		}
+		return classify(err, nil)
+	}
+	t.clearDeadline(conn)
+	return nil
+}
+
 func (t *sftpTarget) Stat(ctx context.Context, remotePath string) (RemoteFile, error) {
-	c, err := t.connect(ctx)
+	var result RemoteFile
+	var notFound bool
+	err := t.withOp(ctx, func(c *sftp.Client) error {
+		info, err := c.Stat(remotePath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				notFound = true
+				return nil
+			}
+			return fmt.Errorf("sftp stat %s: %w", remotePath, err)
+		}
+		result = RemoteFile{Size: info.Size(), ModTime: info.ModTime()}
+		return nil
+	})
 	if err != nil {
 		return RemoteFile{}, err
 	}
-	info, err := c.Stat(remotePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			t.debugf("remote stat %s: not found", remotePath)
-			return RemoteFile{}, ErrNotExist
-		}
-		return RemoteFile{}, fmt.Errorf("sftp stat %s: %w", remotePath, err)
+	if notFound {
+		t.debugf("remote stat %s: not found", remotePath)
+		return RemoteFile{}, ErrNotExist
 	}
-	t.debugf("remote stat %s: size=%d mtime=%s", remotePath, info.Size(), info.ModTime().Format(time.RFC3339))
-	return RemoteFile{Size: info.Size(), ModTime: info.ModTime()}, nil
+	t.debugf("remote stat %s: size=%d mtime=%s", remotePath, result.Size, result.ModTime.Format(time.RFC3339))
+	return result, nil
 }
 
 func (t *sftpTarget) MkdirAll(ctx context.Context, remoteDir string) error {
-	c, err := t.connect(ctx)
-	if err != nil {
-		return err
-	}
 	remoteDir = path.Clean(strings.ReplaceAll(remoteDir, "\\", "/"))
 	if remoteDir == "." || remoteDir == "/" || remoteDir == "" {
 		return nil
 	}
-	t.debugf("mkdir remote dir=%s", remoteDir)
-	if err := c.MkdirAll(remoteDir); err != nil {
-		return fmt.Errorf("sftp mkdirall %s: %w", remoteDir, err)
+	err := t.withOp(ctx, func(c *sftp.Client) error {
+		t.debugf("mkdir remote dir=%s", remoteDir)
+		if err := c.MkdirAll(remoteDir); err != nil {
+			return fmt.Errorf("sftp mkdirall %s: %w", remoteDir, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	return nil
 }
 
 func (t *sftpTarget) Upload(ctx context.Context, localPath, remotePath string, opts UploadOptions) error {
 	t.debugf("upload begin local=%s remote=%s size=%d atomic=%t stall=%s", localPath, remotePath, opts.Size, opts.Atomic, opts.StallTimeout)
-	c, err := t.connect(ctx)
-	if err != nil {
-		return err
-	}
 	if err := t.MkdirAll(ctx, path.Dir(remotePath)); err != nil {
 		return err
 	}
@@ -184,15 +297,18 @@ func (t *sftpTarget) Upload(ctx context.Context, localPath, remotePath string, o
 		// Best-effort cleanup of a leftover temp from an earlier interrupted
 		// run; the name is deterministic so a stale temp is recognizable.
 		t.debugf("atomic upload: remove stale temp %s", temp)
-		_ = c.Remove(temp)
-		if err := t.store(ctx, c, localPath, temp, opts); err != nil {
-			_ = c.Remove(temp)
+		_ = t.remove(ctx, temp)
+		if err := t.store(ctx, localPath, temp, opts); err != nil {
+			_ = t.remove(ctx, temp)
 			return err
 		}
-		if err := c.Rename(temp, remotePath); err != nil {
+		if err := t.Rename(ctx, temp, remotePath); err != nil {
+			if ctx.Err() != nil || errors.Is(err, ErrTimeout) || connectionFailure(ctx, err) {
+				return err
+			}
 			t.debugf("atomic rename %s -> %s failed (%v); falling back to direct overwrite", temp, remotePath, err)
-			_ = c.Remove(temp)
-			if err2 := t.store(ctx, c, localPath, remotePath, opts); err2 != nil {
+			_ = t.remove(ctx, temp)
+			if err2 := t.store(ctx, localPath, remotePath, opts); err2 != nil {
 				return err2
 			}
 		} else {
@@ -200,24 +316,39 @@ func (t *sftpTarget) Upload(ctx context.Context, localPath, remotePath string, o
 		}
 		return t.verify(ctx, remotePath, opts.Size)
 	}
-	if err := t.store(ctx, c, localPath, remotePath, opts); err != nil {
+	if err := t.store(ctx, localPath, remotePath, opts); err != nil {
 		return err
 	}
 	return t.verify(ctx, remotePath, opts.Size)
 }
 
-func (t *sftpTarget) store(ctx context.Context, c *sftp.Client, localPath, remotePath string, opts UploadOptions) error {
+func (t *sftpTarget) remove(ctx context.Context, remotePath string) error {
+	return t.withOp(ctx, func(c *sftp.Client) error {
+		if err := c.Remove(remotePath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("sftp remove %s: %w", remotePath, err)
+		}
+		return nil
+	})
+}
+
+func (t *sftpTarget) store(ctx context.Context, localPath, remotePath string, opts UploadOptions) error {
 	f, err := os.Open(localPath)
 	if err != nil {
 		return fmt.Errorf("open local file: %w", err)
 	}
 	defer f.Close()
 
-	rf, err := c.Create(remotePath)
-	if err != nil {
-		return fmt.Errorf("create remote file: %w", err)
+	var rf *sftp.File
+	if err := t.withOp(ctx, func(c *sftp.Client) error {
+		fh, err := c.Create(remotePath)
+		if err != nil {
+			return fmt.Errorf("create remote file: %w", err)
+		}
+		rf = fh
+		return nil
+	}); err != nil {
+		return err
 	}
-	defer rf.Close()
 
 	t.debugf("upload store begin local=%s remote=%s size=%d", localPath, remotePath, opts.Size)
 	pr := newProgressReader(f)
@@ -230,15 +361,34 @@ func (t *sftpTarget) store(ctx context.Context, c *sftp.Client, localPath, remot
 	reporter := startProgressReporter(actx, t.log, localPath, remotePath, opts.Size, pr, 30*time.Second)
 	defer reporter.Close()
 
+	abort := make(chan struct{})
+	go func() {
+		select {
+		case <-actx.Done():
+			t.debugf("upload aborted by context local=%s remote=%s; closing connection", localPath, remotePath)
+			t.closeConn()
+		case <-abort:
+		}
+	}()
+	defer close(abort)
+
+	// The data phase deliberately runs without a response deadline: it is
+	// guarded by the stall watchdog and context cancellation instead.
 	buf := make([]byte, 64*1024)
 	started := time.Now()
 	if _, err := io.CopyBuffer(rf, pr, buf); err != nil {
 		t.debugf("sftp transfer interrupted remote=%s: %v", remotePath, err)
+		t.closeConn()
 		return classify(err, w)
 	}
-	if err := rf.Close(); err != nil {
+	if err := t.withOp(ctx, func(c *sftp.Client) error {
+		if err := rf.Close(); err != nil {
+			return fmt.Errorf("sftp close %s: %w", remotePath, err)
+		}
+		return nil
+	}); err != nil {
 		t.debugf("sftp transfer interrupted while closing remote=%s: %v", remotePath, err)
-		return classify(err, w)
+		return err
 	}
 	elapsed := time.Since(started)
 	rate := float64(0)
@@ -261,14 +411,12 @@ func (t *sftpTarget) verify(ctx context.Context, remotePath string, expected int
 }
 
 func (t *sftpTarget) Rename(ctx context.Context, from, to string) error {
-	c, err := t.connect(ctx)
-	if err != nil {
-		return err
-	}
-	if err := c.Rename(from, to); err != nil {
-		return fmt.Errorf("%w: %v", ErrRenameUnsupported, err)
-	}
-	return nil
+	return t.withOp(ctx, func(c *sftp.Client) error {
+		if err := c.Rename(from, to); err != nil {
+			return fmt.Errorf("%w: %w", ErrRenameUnsupported, err)
+		}
+		return nil
+	})
 }
 
 func (t *sftpTarget) Close() error {

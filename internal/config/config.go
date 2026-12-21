@@ -51,13 +51,14 @@ type Config struct {
 }
 
 type General struct {
-	Timezone   string         `toml:"timezone"`
-	LogFile    string         `toml:"log_file"`
-	LogLevel   string         `toml:"log_level"`
-	LogMaxSize int            `toml:"log_max_size_mb"`
-	LogBackups int            `toml:"log_max_backups"`
-	StateDB    string         `toml:"state_db"`
-	Location   *time.Location `toml:"-"`
+	Timezone         string         `toml:"timezone"`
+	LogFile          string         `toml:"log_file"`
+	LogLevel         string         `toml:"log_level"`
+	LogMaxSize       int            `toml:"log_max_size_mb"`
+	LogBackups       int            `toml:"log_max_backups"`
+	LogFlushInterval Duration       `toml:"log_flush_interval"`
+	StateDB          string         `toml:"state_db"`
+	Location         *time.Location `toml:"-"`
 }
 
 type Watch struct {
@@ -103,36 +104,40 @@ const (
 )
 
 type Remote struct {
-	Protocol              string   `toml:"protocol"`
-	Host                  string   `toml:"host"`
-	Port                  int      `toml:"port"`
-	User                  string   `toml:"user"`
-	Auth                  string   `toml:"auth"`
-	PasswordEnv           string   `toml:"password_env"`
-	KeyPath               string   `toml:"key_path"`
-	KeyPassphraseEnv      string   `toml:"key_passphrase_env"`
-	HostKeyCheck          string   `toml:"host_key_check"`
-	BasePath              string   `toml:"base_path"`
-	Passive               bool     `toml:"passive"`
-	TLS                   string   `toml:"tls"`
-	InsecureSkipVerify    bool     `toml:"insecure_skip_verify"`
-	ExistPolicy           string   `toml:"exist_policy"`
-	PreserveRelativePath  bool     `toml:"preserve_relative_path"`
-	AtomicUpload          bool     `toml:"atomic_upload"`
-	MTIMEToleranceSeconds int      `toml:"mtime_tolerance_seconds"`
-	ConnectTimeoutSeconds int      `toml:"connect_timeout_seconds"`
-	StallTimeoutSeconds   int      `toml:"stall_timeout_seconds"`
-	Retries               int      `toml:"retries"`
-	RetryBackoff          []string `toml:"retry_backoff"`
-	Concurrency           int      `toml:"concurrency"`
-	VerifyRetries         int      `toml:"verify_retries"`
-	FailedDir             string   `toml:"failed_dir"`
+	Protocol               string   `toml:"protocol"`
+	Host                   string   `toml:"host"`
+	Port                   int      `toml:"port"`
+	User                   string   `toml:"user"`
+	Auth                   string   `toml:"auth"`
+	PasswordEnv            string   `toml:"password_env"`
+	KeyPath                string   `toml:"key_path"`
+	KeyPassphraseEnv       string   `toml:"key_passphrase_env"`
+	HostKeyCheck           string   `toml:"host_key_check"`
+	BasePath               string   `toml:"base_path"`
+	Passive                bool     `toml:"passive"`
+	TLS                    string   `toml:"tls"`
+	InsecureSkipVerify     bool     `toml:"insecure_skip_verify"`
+	ExistPolicy            string   `toml:"exist_policy"`
+	PreserveRelativePath   bool     `toml:"preserve_relative_path"`
+	AtomicUpload           bool     `toml:"atomic_upload"`
+	MTIMEToleranceSeconds  int      `toml:"mtime_tolerance_seconds"`
+	ConnectTimeoutSeconds  int      `toml:"connect_timeout_seconds"`
+	ResponseTimeoutSeconds int      `toml:"response_timeout_seconds"`
+	StallTimeoutSeconds    int      `toml:"stall_timeout_seconds"`
+	Retries                int      `toml:"retries"`
+	RetryBackoff           []string `toml:"retry_backoff"`
+	Concurrency            int      `toml:"concurrency"`
+	VerifyRetries          int      `toml:"verify_retries"`
+	FailedDir              string   `toml:"failed_dir"`
 
 	RetryBackoffDurations []time.Duration `toml:"-"`
 }
 
 func (r Remote) ConnectTimeout() time.Duration {
 	return time.Duration(r.ConnectTimeoutSeconds) * time.Second
+}
+func (r Remote) ResponseTimeout() time.Duration {
+	return time.Duration(r.ResponseTimeoutSeconds) * time.Second
 }
 func (r Remote) StallTimeout() time.Duration {
 	return time.Duration(r.StallTimeoutSeconds) * time.Second
@@ -164,6 +169,9 @@ type Delete struct {
 	Enabled       bool     `toml:"enabled"`
 	AfterUpload   Duration `toml:"after_upload"`
 	RetryInterval Duration `toml:"retry_interval"`
+	// SkippedSame controls whether skipped_same files are also scheduled for
+	// deletion when Enabled is true.
+	SkippedSame bool `toml:"skipped_same"`
 }
 
 type Report struct {
@@ -234,12 +242,13 @@ type Secrets struct {
 func Defaults() *Config {
 	return &Config{
 		General: General{
-			Timezone:   "",
-			LogFile:    "logs/ftpup.log",
-			LogLevel:   "info",
-			LogMaxSize: 10,
-			LogBackups: 5,
-			StateDB:    "ftpup.state.db",
+			Timezone:         "",
+			LogFile:          "logs/ftpup.log",
+			LogLevel:         "info",
+			LogMaxSize:       10,
+			LogBackups:       5,
+			LogFlushInterval: Duration(10 * time.Second),
+			StateDB:          "ftpup.state.db",
 		},
 		Watch: Watch{
 			Recursive:           true,
@@ -252,30 +261,32 @@ func Defaults() *Config {
 			IgnoreZeroByte:      true,
 		},
 		Remote: Remote{
-			Protocol:              "ftp",
-			Auth:                  "password",
-			PasswordEnv:           "FTPUP_FTP_PASSWORD",
-			KeyPassphraseEnv:      "FTPUP_SFTP_KEY_PASSPHRASE",
-			HostKeyCheck:          "skip",
-			BasePath:              "/",
-			Passive:               true,
-			TLS:                   TLSExplicit,
-			InsecureSkipVerify:    true,
-			ExistPolicy:           "skip",
-			PreserveRelativePath:  false,
-			AtomicUpload:          true,
-			MTIMEToleranceSeconds: 2,
-			ConnectTimeoutSeconds: 15,
-			StallTimeoutSeconds:   60,
-			Retries:               3,
-			RetryBackoff:          []string{"5s", "30s", "2m"},
-			Concurrency:           2,
-			VerifyRetries:         0,
+			Protocol:               "ftp",
+			Auth:                   "password",
+			PasswordEnv:            "FTPUP_FTP_PASSWORD",
+			KeyPassphraseEnv:       "FTPUP_SFTP_KEY_PASSPHRASE",
+			HostKeyCheck:           "skip",
+			BasePath:               "/",
+			Passive:                true,
+			TLS:                    TLSExplicit,
+			InsecureSkipVerify:     true,
+			ExistPolicy:            "skip",
+			PreserveRelativePath:   false,
+			AtomicUpload:           true,
+			MTIMEToleranceSeconds:  2,
+			ConnectTimeoutSeconds:  15,
+			ResponseTimeoutSeconds: 60,
+			StallTimeoutSeconds:    60,
+			Retries:                3,
+			RetryBackoff:           []string{"5s", "30s", "2m"},
+			Concurrency:            2,
+			VerifyRetries:          0,
 		},
 		Delete: Delete{
 			Enabled:       true,
 			AfterUpload:   Duration(5 * time.Minute),
 			RetryInterval: Duration(time.Minute),
+			SkippedSame:   true,
 		},
 		Report: Report{
 			BatchSize:       50,
@@ -449,11 +460,17 @@ func (c *Config) resolveRelative(p string) string {
 	return filepath.Join(c.Dir, p)
 }
 
-// absWatchPath resolves a watch path against the process working directory, not
-// the config directory, matching the documented behavior.
+// absWatchPath resolves an absolute or relative watch path. Absolute paths are
+// cleaned so a slash-separated or non-canonical config value (e.g. "D:/data/x")
+// matches the cleaned paths the scanner reports; relative paths resolve against
+// the process working directory, not the config directory, matching the
+// documented behavior.
 func absWatchPath(p string) string {
-	if p == "" || filepath.IsAbs(p) {
+	if p == "" {
 		return p
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
 	}
 	if a, err := filepath.Abs(p); err == nil {
 		return a
@@ -544,6 +561,9 @@ func (c *Config) validate() error {
 	if c.Remote.ConnectTimeoutSeconds <= 0 {
 		return fmt.Errorf("remote.connect_timeout_seconds must be > 0")
 	}
+	if c.Remote.ResponseTimeoutSeconds <= 0 {
+		return fmt.Errorf("remote.response_timeout_seconds must be > 0")
+	}
 	if c.Remote.StallTimeoutSeconds <= 0 {
 		return fmt.Errorf("remote.stall_timeout_seconds must be > 0")
 	}
@@ -599,6 +619,9 @@ func (c *Config) validate() error {
 	}
 	if c.General.LogBackups < 0 {
 		return fmt.Errorf("general.log_max_backups must be >= 0")
+	}
+	if c.General.LogFlushInterval.D() < 0 {
+		return fmt.Errorf("general.log_flush_interval must be >= 0")
 	}
 
 	// SMTP settings are only required when reports are delivered by e-mail.

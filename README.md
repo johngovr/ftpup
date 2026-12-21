@@ -134,6 +134,7 @@ Linux 服务同样没有会话总线，必须依赖桌面用户会话中的 `ftp
 | `watch.scan_interval_seconds` | `5` | 轮询间隔（fsnotify 仅加速） |
 | `watch.include_existing` | `true` | 启动前存量文件是否参与上传 |
 | `watch.ignore_zero_byte` | `true` | 忽略 0 字节文件 |
+| `general.log_flush_interval` | `10s` | 日志周期刷盘间隔；`0` 关闭周期刷盘（轮转与退出仍会刷盘），负数非法 |
 | `remote.protocol` | `ftp` | `ftp` / `ftps` / `sftp` |
 | `remote.port` | `0` | `0` = 21 / 21 / 990 / 22；非默认端口直接填写 |
 | `remote.auth` | `password` | SFTP 可用 `password` 或 `key` |
@@ -143,12 +144,14 @@ Linux 服务同样没有会话总线，必须依赖桌面用户会话中的 `ftp
 | `remote.exist_policy` | `skip` | 远程同名不同内容时 `skip` / `overwrite` |
 | `remote.preserve_relative_path` | `false` | 保留本地相对子路径（相对命中的 watch 根）；上传与 `ftpup-failed` 归档一致，关闭时两者都按文件名平铺 |
 | `remote.atomic_upload` | `true` | 临时名上传后 rename；失败退化为直接覆盖 |
+| `remote.response_timeout_seconds` | `60` | 握手/欢迎语、登录与特性协商、`Stat`/`MkdirAll`/`Rename`、数据连接建立等待的控制阶段超时；必须 `> 0`，超时按超时错误处理并重建连接；数据阶段仍由 `stall_timeout_seconds` 负责 |
 | `remote.retries` / `retry_backoff` | `3` / `["5s","30s","2m"]` | 失败重试 |
 | `remote.concurrency` | `2` | 并发上传数，每个 worker 独立连接 |
 | `remote.verify_retries` | `0` | 上传后 size 校验失败时额外重试次数（容忍元数据延迟） |
 | `remote.failed_dir` | 空 | 空 = `<watch>/../ftpup-failed` |
 | `delete.enabled` | `true` | 上传成功后是否删除本地文件；`false` 保留全部本地文件 |
 | `delete.after_upload` | `5m` | 上传成功后延时删除（`delete.enabled = true` 时生效） |
+| `delete.skipped_same` | `true` | 远端已相同（`skipped_same`）时是否也删除本地文件；来源为 `skipped_same` 的删除以 WARN 记录并含本地路径 |
 | `report.batch_size` / `idle_flush` | `50` / `30m` | 批次阈值与空闲兜底 |
 | `report.delivery` | `log` | 批次汇总的输出去向：`log` 写日志；`email` 走 SMTP |
 | `report.csv_attachment` | `true` | 邮件附件 CSV（仅 `delivery = "email"` 生效） |
@@ -252,18 +255,25 @@ sudo systemctl status ftpup
    强制加密。上传前 `Stat` 远程：size 相同且 mtime 差 ≤ 容差 → `skipped_same`；否则按
    `exist_policy` 记 `skipped_exists` 或覆盖。`atomic_upload` 先传临时名再 rename，
    rename 不支持时退化为直接覆盖并再次校验 size；`verify_retries > 0` 时 size 校验
-   失败会按 0.5s 线性退避重试若干次。操作遇到连接级错误（broken pipe/reset/EOF）时
-   丢弃缓存连接、下次操作自动重连；原子上传的临时名固定为 `<远端名>.ftpup-tmp`，
-   上传前先尽力删除同名残留，避免中断运行留下孤儿临时文件。
+   失败会按 0.5s 线性退避重试若干次。每次实际传输前写一条 INFO
+   `upload begin local=... remote=... size=...`，与 `upload complete` 配对；跳过类结果
+   不产生该 INFO。握手、欢迎语、登录与特性协商、`Stat`/`MkdirAll`/`Rename` 等控制阶段
+   受 `response_timeout_seconds` 约束，超时按超时错误处理；数据阶段仍由
+   `stall_timeout_seconds` 看门狗负责。操作遇到连接级错误（broken pipe/reset/EOF，以及
+   Windows `wsasend`/`wsarecv`/`aborted by the software`）时丢弃缓存连接、下次操作自动
+   重连；原子上传的临时名固定为 `<远端名>.ftpup-tmp`，上传前先尽力删除同名残留，避免
+   中断运行留下孤儿临时文件。
 3. **失败**：每次失败重建连接并按退避重试；耗尽后移动到 `failed_dir`，子目录层级与上传
    一致（`preserve_relative_path` 决定，关闭时按文件名平铺），同名冲突追加 `.YYYYMMDD-HHMMSS`。移动失败则留在原地，下一轮重新处理。
-4. **删除**：`delete.enabled = true`（默认）时，上传成功类结果（ok/skipped/overwritten）
-   写入 `pending_delete`，到 `after_upload` 后删除本地文件；失败按 `retry_interval`
-   重试并将警告并入下一批报告。`delete.enabled = false` 时永不删除本地文件，启动时
-   清空存量 `pending_delete` 行，防止旧调度残留。
+4. **删除**：`delete.enabled = true`（默认）时，上传成功类结果（ok/overwritten）写入
+   `pending_delete`，到 `after_upload` 后删除本地文件；`skipped_same` 仅在
+   `delete.skipped_same = true`（默认）时调度删除，其删除日志为 WARN 且包含本地路径，
+   实际上传的删除日志保持 INFO。`skipped_exists` / `failed` 永不调度删除。删除失败按
+   `retry_interval` 重试并将警告并入下一批报告。`delete.enabled = false` 时永不删除本地
+   文件，启动时清空存量 `pending_delete` 行，防止旧调度残留。
 5. **批次**：待上报队列持久化；达到 `batch_size` 或空闲 `idle_flush` 或关闭时 flush。
    空闲兜底每 120s 轮询一次，因此实际 flush 最多比 `idle_flush` 晚约 2 分钟。
-   单个文件传输完成会写一条 INFO 日志（`upload complete local=... remote=...`）。
+   单个文件传输开始与完成各写一条 INFO 日志（`upload begin ...` / `upload complete local=... remote=...`）。
    报告正文两种模式完全一致；`delivery = "email"` 时邮件发送失败按 1m/5m/15m 退避，
    最多 5 次，之后合并进后续批次（不丢数据）；`delivery = "log"` 时 CSV 附件不适用，
    仅输出正文。
@@ -285,13 +295,21 @@ sudo systemctl status ftpup
 ## 日志与排障
 
 - 文件日志默认 `logs/ftpup.log`，10MB × 5 轮转；级别 `debug|info|warn|error`。
+- 日志按 `general.log_flush_interval`（默认 `10s`）周期刷盘，`0` 关闭周期刷盘；轮转与
+  退出时会刷盘。刷盘失败不中断主流程，但会以 `[ERROR] log sync ...` 写到 stderr。
 - Windows 服务日志还会出现在“事件查看器 → Windows 日志 → 应用程序”。
 - 常见问题：
   - 退出码 2：配置语法/未知字段/非法值。检查报错中的字段名。
   - 退出码 3：缺少环境变量。报错会给出变量名。
   - 文件一直不上传：确认没有命中 ignore 规则、不是 0 字节、已稳定满
     `stability_seconds`；看日志中的 `scan` / `fsnotify` 输出。
-  - 上传后本地未删除：文件在 `pending_delete` 中等待 `after_upload`；删除失败会在日志
+  - 上传挂起或报超时：握手/登录/`Stat` 等控制阶段受 `remote.response_timeout_seconds`
+    约束，超过即报可分类超时并重建连接；服务器磁盘休眠等场景下次重试会用新连接。
+    数据阶段的停滞仍由 `remote.stall_timeout_seconds` 判定。
+  - 日志出现 `wsasend`/`wsarecv`/`aborted by the software`/`forcibly closed` 等：判定为
+    连接失效并丢弃缓存连接，下一次操作自动重连；每次失败重试前都会关闭并重建 Target。
+  - 上传后本地未删除：文件在 `pending_delete` 中等待 `after_upload`；来源为
+    `skipped_same` 的删除记录为 WARN（含本地路径），实际上传的为 INFO。删除失败会在日志
     与下一批报告中提示。
   - 日志反复出现 `report idle wait idle=... threshold=... pending=...`：待上报批次还没到
     `idle_flush` 兜底阈值，守护每 120s 轮询一次并记录；这是正常等待而非错误。想更早出
@@ -328,8 +346,9 @@ sudo systemctl status ftpup
 - 按决策跳过 SFTP host key 与 FTPS 证书校验，仅适用于受控网络。
 - `tls = "explicit-if-available"` 是尽力加密：主动攻击者伪造 `AUTH TLS` 的 5xx 响应可
   诱导回退明文；对安全要求高的场景请使用 `ftps` 强制加密。
-- 连接级错误（broken pipe/reset/EOF）会触发缓存连接失效并重连；极端情况下（服务器
-  静默半开连接）仍可能需要重启进程。
+- 连接级错误（broken pipe/reset/EOF/Windows `wsasend`/`wsarecv`）会触发缓存连接失效并
+  重连，且每次失败重试前重建 Target/连接；极端情况下（服务器静默半开连接）仍可能需要
+  重启进程。控制阶段另有 `remote.response_timeout_seconds` 兜底。
 - FTPS 的 TLS 上限为 1.2：crypto/tls 的 TLS 1.3 大文件上传在某些服务器/网络路径上会
   得到服务端 426 中断，而 TLS 1.2 传输正常；因此主动将 MaxVersion 限定为 TLS 1.2。
 - FTP 使用被动模式；`passive=false` 暂未实现（该字段保留）。
