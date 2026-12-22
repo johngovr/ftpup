@@ -1,6 +1,6 @@
 # Spec: daemon 日志落盘、跳过文件删除与 FTP 连接可靠性
 
-- 状态: ready-for-agent
+- 状态: implemented（T01–T05 交付于分支 daemon；Windows 真机 wsasend/磁盘休眠唤醒冒烟待人工，其余以本地 gofmt/vet/测试 + 零 cgo 三平台交叉编译验证）
 - 日期: 2026-12-21
 - 关联: `.scratch/ftpup-daemon/spec.md`、`.scratch/ftpup-features/spec.md`、`.scratch/notify-and-history/spec.md`、ADR-0004
 
